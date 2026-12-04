@@ -8,7 +8,7 @@ let wakeLock = null;
 
 // ---------- 崩溃诊断 / 自动恢复 ----------
 const SNAP_EVERY = 250;          // 每 250 步把权重 + Adam 状态读到普通内存（崩了就回到这里）
-const POOL_CAP_MB = 640;         // WebGPU 缓冲池超过这个大小就把空闲缓冲释放掉（防止显存越攒越多）
+const POOL_CAP_MB = 512;         // WebGPU 缓冲池超过这个大小就把空闲缓冲释放掉（裁剪尺寸有 9 种，不释放会越攒越多，medium 第 10 步就到 2.4GB）
 const mb = (x) => x == null ? '?' : (x / 1048576).toFixed(0) + 'MB';
 const dbg = [];                  // 最近几次心跳；崩溃时一起打印
 function gpuState() {
@@ -31,7 +31,8 @@ function watchDevice() {          // 记录 GPU 设备丢失 / 未捕获错误�
 }
 function trimGpuPool(capMB) {     // 把 WebGPU 缓冲池里“空闲”的缓冲销毁掉（不碰正在用的）；返回释放的字节数
   if (tf.getBackend() !== 'webgpu') return 0;
-  try { const bm = tf.backend().bufferManager; if (!bm || !bm.freeBuffers || bm.numBytesAllocated < capMB * 1048576) return 0;
+  try { const be = tf.backend(), bm = be.bufferManager; if (!bm || !bm.freeBuffers || bm.numBytesAllocated < capMB * 1048576) return 0;
+    if (be.commandEncoder) { be.endComputePassEncoder(); be.submitQueue(); }      // 先把还没提交的命令交给 GPU，才能安全销毁缓冲
     let freed = 0; bm.freeBuffers.forEach(arr => { arr.forEach(b => { freed += b.size; try { b.destroy(); } catch (e) {} }); arr.length = 0; });
     bm.numFreeBuffers = 0; bm.numBytesAllocated -= freed; return freed; } catch (e) { return 0; }
 }
@@ -51,7 +52,7 @@ async function recoverGpu() {     // 丢掉旧 GPU 状态 → 重建后端 → �
     await sleep(600); const ok = await tf.setBackend(name); await tf.ready(); if (!ok || tf.getBackend() !== name) throw new Error('重新初始化 ' + name + ' 后端失败');
   }
   const zt = tf.add(tf.tensor1d([1, 2, 3]), 1), z = await zt.data(); zt.dispose(); if (z[2] !== 4) throw new Error('新 GPU 自检没通过');
-  T.model = GM.buildModel(snap.cfg); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); GM.restoreSnapshot(T.model, T.trainer, snap);
+  T.model = GM.buildModel(snap.cfg); T.cfg = snap.cfg; T.trainer = mkTrainer(); GM.restoreSnapshot(T.model, T.trainer, snap);
   T.step = snap.step; T.samples = snap.samples; T.ema = snap.ema; T.hist = snap.hist.slice(); T.valHist = snap.valHist.slice(); T.gpuLost = false;
 }
 
@@ -124,11 +125,13 @@ async function loadData(f) {
 // ---------- 模型 ----------
 function newModel(cfg) {
   if (T.model) { T.model.dispose(); T.model = null; } if (T.trainer) { try { T.trainer.dispose(); } catch (e) {} T.trainer = null; }
-  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH }); T.model = GM.buildModel(cfg); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.snap = null;
+  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH }); T.model = GM.buildModel(cfg); T.trainer = mkTrainer(); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.snap = null;
   log('新建模型 C=' + cfg.C + ' N=' + cfg.N + '，参数 ' + (GM.paramCount(T.model) / 1e3).toFixed(0) + 'k');
 }
 function gradKind() { return $('grad').value; }
-function ensureTrainer() { if (!T.trainer || T.trainer.name !== gradKind()) { if (T.trainer) T.trainer.dispose(); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); log('卷积梯度实现：' + $('grad').selectedOptions[0].textContent + '（Adam 动量已重置）'); } }
+function microFor(cfg) { return cfg && cfg.C * cfg.N > 192 ? 32 : 0; }   // 比 small 大的模型：每 32 个样本算一次梯度再相加（结果等价，显存减半）
+function mkTrainer() { return GM.makeTrainer(T.model, { grad: gradKind(), micro: microFor(T.cfg) }); }
+function ensureTrainer() { if (!T.trainer || T.trainer.name !== gradKind() || (T.trainer.micro || 0) !== microFor(T.cfg)) { if (T.trainer) T.trainer.dispose(); T.trainer = mkTrainer(); log('卷积梯度实现：' + $('grad').selectedOptions[0].textContent + '（Adam 动量已重置）'); } }
 function currentCfg() { const k = $('preset').value; return Object.assign({ name: k }, GM.PRESETS[k]); }
 function ensureValSet() {
   if (D.valSet) return D.valSet; if (!D.val.length) { log('没有验证局，验证指标不可用'); return null; }
@@ -215,7 +218,7 @@ async function trainLoop() {
   const bs = parseInt($('bs').value) || 64, base = parseFloat($('lr').value) || 1e-3; T.total = parseInt($('total').value) || 30000; const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
   ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff), crop: true });
   let valSet = ensureValSet(); const hadAdam = T.step > 0 && T.trainer.opt && T.trainer.opt.t > 0;
-  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
+  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.trainer.micro ? '，每 ' + T.trainer.micro + ' 个样本分一份算梯度（省显存）' : '') + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
   let tPrev = performance.now(), sPrev = T.step, lastCk = T.step, lastSnap = T.step, consec = 0, recovered = 0, restoredAt = -1;
   T.t0 = performance.now(); T.trims = 0; T.snap = null; dbg.length = 0; watchDevice(); restarting = false;
   { const a = autoGet() || {}; let hasData = false; try { hasData = !!(await idbGet('data')); } catch (e) {}
@@ -238,11 +241,10 @@ async function trainLoop() {
       if (!T.snap) { await takeSnap(); heartbeat(); }
       const t = GM.toTensors(S.nextBatch(bs)); T.lastShape = t.x.shape.join('×'); let r;
       try { r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0); } finally { Object.values(t).forEach(x => x.dispose()); }
-      T.step++; T.samples += bs; touch();
+      T.step++; T.samples += bs; touch(); if (trimGpuPool(POOL_CAP_MB)) T.trims++;
       if (T.step % 10 === 0) {
         const p = (await r.pol.data())[0], g = (await r.gnorm.data())[0]; Object.values(r).forEach(x => x.dispose());
         if (!isFinite(p) || !isFinite(g)) { log('✖ 损失出现 NaN/Inf，已停止。建议降低学习率或换 WebGL 后端重试。'); T.running = false; break; }
-        const fr = trimGpuPool(POOL_CAP_MB); if (fr) T.trims++;
         T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05; T.hist.push({ s: T.step, l: T.ema });
         const now = performance.now(), sps = (T.step - sPrev) * bs / ((now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step;
         refreshStats(); if (T.step % 50 === 0) { drawChart(); heartbeat(); }
