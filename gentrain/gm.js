@@ -179,8 +179,27 @@ class FlatAdam {
 function makeTrainer(model, o) {
   o = o || {}; const vars = model.trainableWeights.map(w => w.val);
   if (o.legacy) { const opt = tf.train.adam(1e-3); return { name: 'legacy', step: (t, lr, clip) => trainStep(model, opt, t, lr, clip), dispose: () => opt.dispose() }; }
-  const opt = new FlatAdam(vars), grad = o.grad || 'custom';
-  return { name: grad, opt, dispose: () => opt.dispose(), step: (t, lr, clip) => tf.tidy(() => {
+  const opt = new FlatAdam(vars), grad = o.grad || 'custom', micro = o.micro || 0;
+  // 分小批：把一批拆成几份分别算梯度再相加（没有 BatchNorm，所以和整批一次算在数学上等价），显存峰值按份数降低
+  const stepMicro = (t, lr, clip) => {
+    const B = t.x.shape[0], n = Math.ceil(B / micro), denom = tf.tidy(() => tf.maximum(tf.sum(t.w), 1)); let acc = null, pol = null, val = null;
+    for (let k = 0; k < n; k++) {
+      const b0 = k * micro, bn = Math.min(micro, B - b0);
+      const r = tf.tidy(() => {
+        const tk = { x: tf.slice(t.x, [b0, 0, 0, 0], [bn, -1, -1, -1]), m: tf.slice(t.m, [b0, 0], [bn, -1]), y: tf.slice(t.y, [b0], [bn]), w: tf.slice(t.w, [b0], [bn]), v: tf.slice(t.v, [b0], [bn]) };
+        let pk, vk; const g = tf.variableGrads(() => {
+          const out = forward(model, tk.x, t.crop, grad), masked = tf.add(out[0], tk.m), lp = tf.logSoftmax(masked), nll = tf.neg(tf.sum(tf.mul(tf.oneHot(tk.y, NA), lp), 1));
+          pk = tf.keep(tf.div(tf.sum(tf.mul(nll, tk.w)), denom)); vk = tf.keep(tf.div(tf.sum(tf.square(tf.sub(tf.squeeze(out[1], [1]), tk.v))), B));
+          return tf.add(pk, tf.mul(0.5, vk)); }, vars).grads;
+        const gs = vars.map(v => g[v.name]); if (!pol) return { gs, pol: pk, val: vk };
+        const o2 = { gs: gs.map((x, i) => tf.add(x, acc[i])), pol: tf.add(pol, pk), val: tf.add(val, vk) }; pk.dispose(); vk.dispose(); return o2;
+      });
+      if (acc) acc.forEach(x => x.dispose()); if (pol) { pol.dispose(); val.dispose(); } acc = r.gs; pol = r.pol; val = r.val;
+    }
+    denom.dispose();
+    const gnorm = tf.tidy(() => opt.apply(acc, lr, clip)); acc.forEach(x => x.dispose()); return { pol, val, gnorm };
+  };
+  return { name: grad, opt, micro, dispose: () => opt.dispose(), step: (t, lr, clip) => (micro && t.x.shape[0] > micro) ? stepMicro(t, lr, clip) : tf.tidy(() => {
     let parts; const r = tf.variableGrads(() => { parts = lossFrom(forward(model, t.x, t.crop, grad), t); tf.keep(parts.pol); tf.keep(parts.val); return parts.total; }, vars);
     const gnorm = opt.apply(vars.map(v => r.grads[v.name]), lr, clip);
     return { pol: parts.pol, val: parts.val, gnorm };
