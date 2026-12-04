@@ -1,7 +1,7 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v15';
+const VERSION = 'v16';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
@@ -25,7 +25,7 @@ function refreshButtons() {
   $('btnPlay').disabled = !T.eng || !hasData || run || busy; $('btnExport').disabled = !T.eng || run || busy; $('btnSave').disabled = !T.eng || run || busy;
   for (const id of [...SETTING_IDS, 'imitAll', 'dataFile', 'maxGames', 'impFile', 'btnClear', 'btnCached']) $(id).disabled = run || busy;
 }
-function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.imitAll = $('imitAll').checked; return o; }
+function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.imitAll = $('imitAll').checked; o.ver = VERSION; return o; }
 function applySettings(o) {
   if (!o) return;
   for (const k of SETTING_IDS) if (o[k] != null && o[k] !== '') { if (k === 'preset' && !(o[k] in GEngine.PRESETS)) continue; $(k).value = o[k]; }
@@ -37,7 +37,7 @@ const currentCfg = () => { const k = $('preset').value; return Object.assign({ n
 function lrAt(step, base, total) { const w = 100; if (step < w) return base * (step + 1) / w; const p = Math.min(1, (step - w) / Math.max(1, total - w)); return base * (0.1 + 0.9 * 0.5 * (1 + Math.cos(Math.PI * p))); }
 function showModelInfo() {
   const cfg = currentCfg(), bs = batchSize(), n = GEngine.paramCount(cfg), mem = GEngine.memEstimate(cfg, Math.max(bs, VAL_BS)) / MB;
-  $('modelInfo').innerHTML = '参数 ' + (n / 1e4).toFixed(1) + ' 万 · 卷积 ' + (2 * cfg.N + 2) + ' 层' + (cfg.gp ? ' · 全局池化在第 ' + cfg.gp.map(x => x + 1).join('、') + ' 块后' : '') + ' · GPU 缓冲约 ' + mem.toFixed(0) + ' MB（批 ' + bs + '）' + (mem > 900 ? ' <span class="bad">太大，请减小批大小</span>' : '');
+  $('modelInfo').innerHTML = '参数 ' + (n / 1e4).toFixed(1) + ' 万 · 卷积 ' + (2 * cfg.N + 2) + ' 层' + (cfg.gp ? ' · 全局池化在第 ' + cfg.gp.map(x => x + 1).join('、') + ' 块后' : '') + ' · 输入 ' + GEngine.inC(cfg) + ' 通道' + (cfg.feat ? '（含规则特征）' : '') + ' · GPU 缓冲约 ' + mem.toFixed(0) + ' MB（批 ' + bs + '）' + (mem > 900 ? ' <span class="bad">太大，请减小批大小</span>' : '');
 }
 
 // ---------- GPU ----------
@@ -134,7 +134,7 @@ function setCkInfo(step, at) { $('ckInfo').textContent = '本机存档：第 ' +
 async function checkpoint(quiet) {
   if (!T.eng) return false;
   try {
-    const snap = await T.eng.snapshot(), cfg = Object.assign(GD.cleanCfg(T.cfg), { arch: GD.ARCH }), at = Date.now();
+    const snap = await T.eng.snapshot(), cfg = Object.assign(GD.cleanCfg(T.cfg), { arch: GD.archOf(T.cfg) }), at = Date.now();
     await idbPut('ckpt', { json: GD.snapToJson(snap, T.cfg, { step: T.step, samples: T.samples }), adam: snap.adam, step: T.step, samples: T.samples, cfg,
       hist: T.hist.slice(-600), valHist: T.valHist.slice(), settings: getSettings(), at, ver: VERSION });
     T.hasCkpt = true; T.ckStep = T.step; setCkInfo(T.step, at); if (!quiet) log('已存到本机（第 ' + T.step + ' 步）'); refreshButtons(); return true;
@@ -214,11 +214,12 @@ async function trainLoop() {
   try {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
-    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: Date.now() & 0xffff });
+    const feat = !!T.cfg.feat;
+    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: Date.now() & 0xffff, feat });
     const saved = await checkpoint(true);       // 先存一次，之后出错才能自动续跑
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, settings: getSettings(), ver: VERSION }));
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');
-    const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777) : null;
+    const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
     log('开始训练：' + T.cfg.name + '（' + T.eng.n + ' 参数），批 ' + bs + '，学习率 ' + lrBase.toPrecision(3) + '，从第 ' + T.step + ' 步到第 ' + total + ' 步');
     tStart = performance.now(); let tPrev = tStart, sPrev = T.step, lastCk = tStart, tSample = 0, tEnc = 0, tWin = tStart, wStep = T.step;
     T.spsEma = 0;
@@ -284,7 +285,7 @@ async function onResume(automatic) {
     let adamOk = false; if (c.adam) { try { T.eng.setAdam(c.adam); adamOk = true; } catch (e) { log('Adam 动量没能恢复：' + (e.message || e)); } }
     T.step = c.step || 0; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.ema = T.hist.length ? T.hist[T.hist.length - 1].l : null;
     if (pw.cfg.name in GEngine.PRESETS) $('preset').value = pw.cfg.name; showModelInfo();
-    if (pw.arch && pw.arch !== GD.ARCH) log('提示：这是旧版（v1）权重，能载入，但效果会和原来略有不同。');
+    if (pw.arch && pw.arch !== GD.archOf(pw.cfg)) log('提示：这是旧版（v1）权重，能载入，但效果会和原来略有不同。');
     log('已从存档恢复到第 ' + T.step + ' 步（' + pw.cfg.name + (adamOk ? '，含 Adam 动量' : '，没有 Adam 动量') + (c.ver ? '，存档版本 ' + c.ver : '，v14 或更早的存档') + '）');
     if (automatic !== true) autoSet({ on: 0, tries: 0, restarts: 0 });
     drawChart(); refreshStats(); ok = true;
@@ -298,10 +299,15 @@ async function onBench() {
   if (T.running || T.busy || restarting || !D.train.length) return;
   setBusy(true);
   try {
-    const bs = batchSize(), S = new GD.Sampler(D.train, { seed: 9 }), batches = [];
-    for (let i = 0; i < 4; i++) { const b = S.nextBatch(bs, GD.newBatch(bs)); batches.push(b); }
-    log('测速：批 ' + bs + '，每个模型用同样 4 批真实数据（裁剪 ' + batches.map(b => b.hh + '×' + b.ww).join('、') + '），预热 3 步后连续训练约 2 秒，结果不含 CPU 采样。');
-    const rows = [], names = ['tiny', 'mid', 'midg', 'deep', 'small', 'deep48', 'medium'];
+    const bs = batchSize(), sets = {};
+    for (const feat of [false, true]) {          // 两种输入各 4 批（同一个种子 → 同样的局面和裁剪）
+      const S = new GD.Sampler(D.train, { seed: 9, feat }), bl = [], t0 = performance.now();
+      for (let i = 0; i < 4; i++) bl.push(S.nextBatch(bs, GD.newBatch(bs, S.nc)));
+      sets[feat ? 1 : 0] = { bl, ms: (performance.now() - t0) / 4 };
+    }
+    const batches = sets[0].bl;
+    log('测速：批 ' + bs + '，每个模型用同样 4 批真实数据（裁剪 ' + batches.map(b => b.hh + '×' + b.ww).join('、') + '），预热 3 步后连续训练约 2 秒，结果不含 CPU 采样。CPU 采样一批：旧输入 ' + sets[0].ms.toFixed(1) + ' ms，规则特征 ' + sets[1].ms.toFixed(1) + ' ms。');
+    const rows = [], names = ['mid', 'deep', 'deep48', 'f32', 'f48', 'f64', 'f96'];
     $('benchOut').innerHTML = '<div class="mut">测速中…</div>';
     for (const name of names) {
       const cfg = Object.assign({ name }, GEngine.PRESETS[name]);
@@ -309,6 +315,7 @@ async function onBench() {
       let eng = null;
       try {
         eng = await GEngine.Engine.create(T.dev, cfg, bs);
+        const batches = sets[cfg.feat ? 1 : 0].bl;
         for (let i = 0; i < 3; i++) eng.trainStep(batches[i % 4], 1e-4, 1);
         await eng.finish();
         let n = 0; const t0 = performance.now();
@@ -321,7 +328,7 @@ async function onBench() {
       await sleep(50);
     }
     $('benchOut').innerHTML = rows.length ? '<table><tr><th>模型</th><th>结构</th><th>参数</th><th>ms/步</th><th>样本/秒</th><th>GPU MB</th></tr>' + rows.map(r =>
-      '<tr><td>' + r.name + '</td><td>' + r.cfg.C + '×' + r.cfg.N + (r.cfg.gp ? '+池化' : '') + '</td><td>' + (r.n / 1e4).toFixed(1) + '万</td><td>' + r.ms.toFixed(1) + '</td><td><b>' + r.sps.toFixed(0) + '</b></td><td>' + r.mb.toFixed(0) + '</td></tr>').join('') + '</table><div class="mut">批 ' + bs + '。实际训练还要加上 CPU 采样（和 GPU 并行）、验证和存档，通常会低一些。</div>' : '';
+      '<tr><td>' + r.name + '</td><td>' + r.cfg.C + '×' + r.cfg.N + (r.cfg.gp ? '+池化' : '') + (r.cfg.feat ? '+规则' : '') + '</td><td>' + (r.n / 1e4).toFixed(1) + '万</td><td>' + r.ms.toFixed(1) + '</td><td><b>' + r.sps.toFixed(0) + '</b></td><td>' + r.mb.toFixed(0) + '</td></tr>').join('') + '</table><div class="mut">批 ' + bs + '。实际训练还要加上 CPU 采样（和 GPU 并行）、验证和存档，通常会低一些。</div>' : '';
   } catch (e) { log('✖ 测速出错：' + (e.message || e)); }
   finally { setBusy(false); }
 }
@@ -390,14 +397,15 @@ function drawChart() {
 async function main() {
   for (const k of ['gio_backend', 'gio_v13_speed', 'gio_v13_recovery', 'gio_load_cached']) { try { localStorage.removeItem(k); } catch (e) {} }   // v13/v14 的旧设置，已不再使用
   for (const id of [...SETTING_IDS, 'imitAll']) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); });
-  applySettings(lsGet('gio_ui'));
+  const ui = lsGet('gio_ui'); if (ui && ui.ver !== VERSION) delete ui.preset;      // 新版本第一次打开：用新的默认模型
+  applySettings(ui);
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
   $('btnTrain').onclick = onTrain; $('btnResume').onclick = () => onResume(false); $('btnBench').onclick = onBench;
   $('btnStop').onclick = () => { T.stopRequested = true; T.running = false; autoOff(); refreshButtons(); log('正在停止：等 GPU 做完已排队的几步，然后存档…'); };
   $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => checkpoint(false); $('btnClear').onclick = onClear;
   showModelInfo(); drawChart();
   const ok = await initGPU();
-  log('版本 ' + VERSION + ' · 手写 WebGPU 训练引擎（不再使用 TF.js）' + (ok ? ' · GPU：' + (T.gpuInfo || '未知') : ''));
+  log('版本 ' + VERSION + ' · 手写 WebGPU 训练引擎 · 新增规则特征模型 f32/f48/f64/f96' + (ok ? ' · GPU：' + (T.gpuInfo || '未知') : ''));
   envInfo(); await probeCkpt(); refreshButtons(); checkLastRun();
   window.__gio = { D, T, log };
   if (ok) await autoResumeIfNeeded();
