@@ -7,7 +7,7 @@ const cpuConv = root.gioCPUConv || (typeof require === 'function' && require('./
 const tiledFilter = root.gioFilterGradient || (typeof require === 'function' && require('./webgpu-gradient.js'));
 const gpuSpeed = root.GIOWebGPUSpeed || (typeof require === 'function' && require('./webgpu-speed.js'));
 const { P, NT, NC, NA } = GIO;
-const PRESETS = { tiny: { C: 24, N: 2 }, small: { C: 48, N: 4 }, medium: { C: 64, N: 6 }, large: { C: 96, N: 8 } };
+const PRESETS = { tiny: { C: 24, N: 2 }, mid: { C: 32, N: 3 }, small: { C: 48, N: 4 }, medium: { C: 64, N: 6 }, large: { C: 96, N: 8 } };
 
 function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
