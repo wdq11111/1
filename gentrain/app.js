@@ -14,10 +14,12 @@ function gpuState() {
   let m = {}, peak = {}; try { m = tf.memory(); peak = (tf.getBackend() === 'webgpu' && tf.backend().bufferManager.gioBudget) || {}; } catch (e) {}
   return (T.cfg ? T.cfg.name + ' ' : '') + 'step ' + T.step + ' | ' + tf.getBackend() + ' | 张量 ' + m.numTensors + ' | 张量字节 ' + mb(m.numBytes) + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 峰值在用 ' + mb(peak.peakUsed) + ' / 已分配 ' + mb(peak.peakAllocated) + ' | 拒绝分配 ' + (peak.denied || 0) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
 }
-const VERSION = 'v13';
+const VERSION = 'v14';
 let smallRoute = null, recoveryMode = null, tuningAbort = null;
 const editedSettings = new Set();
-const isSmallGPU = cfg => cfg?.C === 48 && cfg.N === 4 && tf.getBackend() === 'webgpu';
+const autoTuneOn = () => { try { return $('memMode').value === 'autotune'; } catch (e) { return false; } };
+// v14：small 默认走极速（v5 在真机上 277 样本/秒、约 713MB 稳定）；v13 的保守自动测速只在显存模式选“small 保守自动测速”时启用
+const isSmallGPU = cfg => cfg?.C === 48 && cfg.N === 4 && tf.getBackend() === 'webgpu' && autoTuneOn();
 function hbLoad() { try { return JSON.parse(localStorage.getItem('gio_hb') || 'null'); } catch (e) { return null; } }
 function heartbeat(tag) {          // 心跳写进 localStorage：页面被系统直接杀掉时，刷新后还能看到最后的显存记录
   const st = (tag ? tag + ' | ' : '') + gpuState(); dbg.push(st); if (dbg.length > 8) dbg.shift();
@@ -175,8 +177,8 @@ const PLANS = {
   fixed1: { name: '保底 26×26 / 1', crop: false, micro: 1, valBs: 1, cap: 256, hard: 512 }
 };
 function memPlan(cfg) {
-  if (cfg?.C === 48 && cfg.N === 4 && recoveryMode) return PLANS[recoveryMode] || PLANS.fixed4;
-  if (cfg?.C === 48 && cfg.N === 4) {
+  if (cfg?.C === 48 && cfg.N === 4 && autoTuneOn()) {
+    if (recoveryMode) return PLANS[recoveryMode] || PLANS.fixed4;
     return isSmallGPU(cfg) && smallRoute ? GIOAutoSpeed.plan(smallRoute) : PLANS.fixed4;
   }
   const m = $('memMode').value || 'auto', big = cfg && cfg.C * cfg.N > 192, large = cfg && cfg.C >= 96;
@@ -674,7 +676,7 @@ function prepareRecovery() {
     a.tries = 0; a.restarts = 0; a.safeMode = null;
     if (old) log('兼容版本 v12 及更早存档，恢复模型与 Adam。');
   }
-  if (name === 'small') {
+  if (name === 'small' && a.settings?.memMode === 'autotune') {
     a.safeMode = null;
     if (!old && failed && (hb?.ver === VERSION || a.failedVersion === VERSION)) {
       const previous = recoveryMode;

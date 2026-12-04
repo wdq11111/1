@@ -24,7 +24,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
 </head>
 <body><div class="wrap">
 <h1>将军训练台</h1>
-<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v13</span></div>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v14</span></div>
 
 <div class="card"><h2><span class="n">1</span>载入对局数据</h2>
  <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
@@ -33,7 +33,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
 </div>
 
 <div class="card"><h2><span class="n">2</span>训练设置</h2>
- <div class="row"><label>模型 <select id="preset"><option value="tiny">tiny（先测流程）</option><option value="small" selected>small</option><option value="medium">medium</option><option value="large">large</option></select></label>
+ <div class="row"><label>模型 <select id="preset"><option value="tiny">tiny（最快）</option><option value="mid" selected>mid（中号，推荐）</option><option value="small">small</option><option value="medium">medium</option><option value="large">large</option></select></label>
   <label>批大小 <input id="bs" type="number" value="64" min="8" step="8"></label>
   <label>学习率 <input id="lr" type="number" value="0.001" step="0.0005" min="0.00005"></label>
   <label>总步数 <input id="total" type="number" value="30000" step="1000" min="100"></label>
@@ -41,7 +41,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
  <div class="row"><label>采样率 <input id="psample" type="number" value="0.3" step="0.05" min="0.05" max="1"></label>
   <label><input id="imitAll" type="checkbox"> 连败者的走法也模仿（默认只学胜者）</label>
   <label hidden>卷积梯度 <select id="grad"><option value="auto" selected>自动安全选择</option><option value="builtin">TF.js 自带</option><option value="splitk" disabled>FP32 分块反传（small，批 ≤64）</option><option value="custom">自定义 im2col</option><option value="packed">正向卷积算输入梯度</option><option value="cpu" disabled>CPU 稀疏卷积</option><option value="tiled" disabled>旧 WebGPU 分块（已停用）</option></select></label>
-  <label hidden>显存模式 <select id="memMode"><option value="auto" selected>自动（small 极速 / medium 4 / large 2）</option><option value="turbo">极速（small/tiny）</option><option value="fast">快速·逐步等待（small/tiny）</option><option value="fixed16" hidden>旧版兼容</option><option value="fixed8">固定 8 个一份</option><option value="fixed4">安全 4 个一份</option><option value="fixed2">极省 2 个一份</option><option value="fixed1">保底 1 个一份</option></select></label>
+  <label hidden>显存模式 <select id="memMode"><option value="auto" selected>自动（tiny/mid/small 极速 · medium 4 · large 2）</option><option value="autotune">small 保守自动测速（v13）</option><option value="turbo">极速（small/tiny）</option><option value="fast">快速·逐步等待（small/tiny）</option><option value="fixed16" hidden>旧版兼容</option><option value="fixed8">固定 8 个一份</option><option value="fixed4">安全 4 个一份</option><option value="fixed2">极省 2 个一份</option><option value="fixed1">保底 1 个一份</option></select></label>
   <label hidden>后端 <select id="backendMode"><option value="webgpu">WebGPU</option><option value="webgl">WebGL（备用）</option><option value="cpu">CPU（很慢）</option></select></label></div>
  <div class="row"><button hidden id="btnBench" class="sec" disabled>① 测速</button><button id="btnTrain" disabled>开始训练</button><button id="btnStop" class="stop" disabled>停止</button><button id="btnResume" class="sec" disabled>从存档继续</button></div>
  <div class="mut" id="autoInfo">small 首次训练会自动测速，转用本机通过权重和显存检查的最快方案。测速结果保存在本机。medium 和 large 自动分批。训练时请保持 Safari 在前台。</div>
@@ -71,15 +71,15 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
  <details style="margin-top:8px"><summary>环境信息</summary><div id="env" class="mut" style="margin-top:6px"></div></details></div>
 </div>
-<script src="tf.min.js?v=13"></script>
-<script src="tf-backend-webgpu.min.js?v=13"></script>
-<script src="sim.js?v=13"></script>
-<script src="webgpu-gradient.js?v=13"></script>
-<script src="webgpu-speed.js?v=13"></script>
-<script src="cpu-conv.js?v=13"></script>
-<script src="gm.js?v=13"></script>
-<script src="gpu-budget.js?v=13"></script>
-<script src="bench.js?v=13"></script>
-<script src="auto-speed.js?v=13"></script>
-<script src="app.js?v=13"></script>
+<script src="tf.min.js?v=14"></script>
+<script src="tf-backend-webgpu.min.js?v=14"></script>
+<script src="sim.js?v=14"></script>
+<script src="webgpu-gradient.js?v=14"></script>
+<script src="webgpu-speed.js?v=14"></script>
+<script src="cpu-conv.js?v=14"></script>
+<script src="gm.js?v=14"></script>
+<script src="gpu-budget.js?v=14"></script>
+<script src="bench.js?v=14"></script>
+<script src="auto-speed.js?v=14"></script>
+<script src="app.js?v=14"></script>
 </body></html>
