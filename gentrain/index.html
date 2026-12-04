@@ -24,7 +24,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
 </head>
 <body><div class="wrap">
 <h1>将军训练台</h1>
-<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v9</span></div>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v10</span></div>
 
 <div class="card"><h2><span class="n">1</span>载入对局数据</h2>
  <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
@@ -41,7 +41,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
  <div class="row"><label>采样率 <input id="psample" type="number" value="0.3" step="0.05" min="0.05" max="1"></label>
   <label><input id="imitAll" type="checkbox"> 连败者的走法也模仿（默认只学胜者）</label>
   <label>卷积梯度 <select id="grad"><option value="auto" selected>自动安全选择</option><option value="custom">自定义 im2col</option><option value="builtin">TF.js 自带</option><option value="packed">正向卷积算输入梯度</option><option value="cpu" disabled>CPU 稀疏卷积</option><option value="tiled" disabled>WebGPU 分块（实验，暂禁用）</option></select></label>
-  <label>显存模式 <select id="memMode"><option value="auto" selected>自动（medium 4 / large 2）</option><option value="fast">快速（small/tiny）</option><option value="fixed16" hidden>旧版兼容</option><option value="fixed8">固定 8 个一份</option><option value="fixed4">安全 4 个一份</option><option value="fixed2">极省 2 个一份</option><option value="fixed1">保底 1 个一份</option></select></label>
+  <label>显存模式 <select id="memMode"><option value="auto" selected>自动（small 极速 / medium 4 / large 2）</option><option value="turbo">极速（small/tiny）</option><option value="fast">快速·逐步等待（small/tiny）</option><option value="fixed16" hidden>旧版兼容</option><option value="fixed8">固定 8 个一份</option><option value="fixed4">安全 4 个一份</option><option value="fixed2">极省 2 个一份</option><option value="fixed1">保底 1 个一份</option></select></label>
   <label>后端 <select id="backendMode"><option value="webgpu">WebGPU</option><option value="webgl">WebGL（备用）</option><option value="cpu">CPU（很慢）</option></select></label></div>
  <div class="row"><button id="btnBench" class="sec" disabled>① 测速</button><button id="btnTrain" disabled>② 开始训练</button><button id="btnStop" class="stop" disabled>停止</button><button id="btnResume" class="sec" disabled>从存档继续</button></div>
  <div class="mut">点“测速”可比较同一批数据的完整训练步耗时。v9 在每个分批完成后等待 GPU，避免排队积压；medium/large 默认保守分批。测速不再尝试危险的超大批。切换后端将刷新页面，请先停止训练并保存。训练时请保持 Safari 在前台、屏幕常亮，页面切到后台会暂停。</div>
@@ -71,12 +71,12 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
  <details style="margin-top:8px"><summary>环境信息</summary><div id="env" class="mut" style="margin-top:6px"></div></details></div>
 </div>
-<script src="tf.min.js?v=9"></script>
-<script src="tf-backend-webgpu.min.js?v=9"></script>
-<script src="sim.js?v=9"></script>
-<script src="webgpu-gradient.js?v=9"></script>
-<script src="cpu-conv.js?v=9"></script>
-<script src="gm.js?v=9"></script>
-<script src="gpu-budget.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="tf.min.js?v=10"></script>
+<script src="tf-backend-webgpu.min.js?v=10"></script>
+<script src="sim.js?v=10"></script>
+<script src="webgpu-gradient.js?v=10"></script>
+<script src="cpu-conv.js?v=10"></script>
+<script src="gm.js?v=10"></script>
+<script src="gpu-budget.js?v=10"></script>
+<script src="app.js?v=10"></script>
 </body></html>
