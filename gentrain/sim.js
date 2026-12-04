@@ -131,17 +131,41 @@ function buildMask(g, p, mem, out, strict) {
 // 回放游标：按 tick 推进，onMove 在该 tick 所有走子执行之前对每个“有效”走子回调
 class Replay {
   constructor(R) { this.R = R; this.g = new Game(R); this.mi = 0; this.ai = 0;
+    // Memory is monotonic. Only newly occupied cells reveal new neighbours.
+    this.rebuildMemory = true; this.changedOwners = [];
     this.last = R.nmoves ? R.mv[(R.nmoves - 1) * 5 + 4] : 0; this.mem = [newMem(this.g.n), newMem(this.g.n)]; this.done = false; }
   step(onMove) {
     const g = this.g, R = this.R, mv = R.mv;
     if (g.alive <= 1 || g.turn > this.last + 1) { this.done = true; return false; }
-    updateMem(g, 0, this.mem[0]); updateMem(g, 1, this.mem[1]);
+    if (this.rebuildMemory) {
+      updateMem(g, 0, this.mem[0]); updateMem(g, 1, this.mem[1]);
+      this.rebuildMemory = false;
+    } else {
+      for (const cell of this.changedOwners) {
+        const player = g.owner[cell];
+        if (player < 0) continue;
+        const mem = this.mem[player], y = Math.floor(cell / g.W), x = cell % g.W;
+        for (let r = Math.max(0, y - 1); r <= Math.min(g.H - 1, y + 1); r++) {
+          for (let c = Math.max(0, x - 1); c <= Math.min(g.W - 1, x + 1); c++) {
+            const tile = r * g.W + c;
+            if (g.mount[tile]) mem.mount[tile] = 1;
+            if (g.cityMask[tile]) mem.city[tile] = 1;
+          }
+        }
+      }
+    }
+    this.changedOwners.length = 0;
     const b0 = this.mi; while (this.mi < R.nmoves && mv[this.mi * 5 + 4] <= g.turn) this.mi++;
     const b1 = this.mi;
     if (onMove) for (let k = b0; k < b1; k++) { const p = mv[5*k], s = mv[5*k+1];
       if (g.owner[s] !== p || g.army[s] <= 1) continue; onMove(p, s, mv[5*k+2], mv[5*k+3], mv[5*k+4], this.mem[p]); }
-    for (let k = b0; k < b1; k++) g.move(mv[5*k], mv[5*k+1], mv[5*k+2], mv[5*k+3]);
-    while (this.ai < R.afks.length && R.afks[this.ai][1] <= g.turn) { g.afk(R.afks[this.ai][0]); this.ai++; }
+    for (let k = b0; k < b1; k++) {
+      const dest = mv[5*k+2], old = g.owner[dest], alive = g.alive;
+      g.move(mv[5*k], mv[5*k+1], dest, mv[5*k+3]);
+      if (old !== g.owner[dest]) this.changedOwners.push(dest);
+      if (alive !== g.alive) this.rebuildMemory = true;
+    }
+    while (this.ai < R.afks.length && R.afks[this.ai][1] <= g.turn) { g.afk(R.afks[this.ai][0]); this.rebuildMemory = true; this.ai++; }
     g.tick(); return true;
   }
 }
