@@ -85,8 +85,8 @@ function updateMem(g, p, mem) {
 const L6 = 1 / 6;
 // 构造玩家 p 视角的输入 [26,26,19]（NHWC，写入 out，out 需长度 NT*NC）。返回 [我方总兵, 我方地块, 敌方总兵, 敌方地块, tick]
 const _sc = [0, 0, 0, 0, 0];
-function buildObs(g, p, mem, out) {
-  const W = g.W, n = g.n; out.fill(0);
+function buildObs(g, p, mem, out, alreadyZero = false) {
+  const W = g.W, n = g.n; if (!alreadyZero) out.fill(0);
   computeVis(g, p, _vis);
   let myA = 0, myT = 0, opA = 0, opT = 0;
   for (let i = 0; i < n; i++) {
@@ -115,15 +115,16 @@ function encodeAction(W, s, e, f) {
 function decodeAction(W, idx) { const t = (idx / 8) | 0, k = idx - t * 8, r = (t / P) | 0, c = t - r * P, dir = k >> 1;
   return { s: r * W + c, e: (r + DR[dir]) * W + (c + DC[dir]), f: k & 1, r, c, dir }; }
 // 合法动作掩码 out[NA]=0/1。strict=true 时（对局用）排除已知的山；训练时不排除（人类示范里没有撞山的步）
-function buildMask(g, p, mem, out, strict) {
-  const W = g.W, H = g.H; out.fill(0); let cnt = 0;
+function buildMask(g, p, mem, out, strict, additive = false) {
+  const W = g.W, H = g.H, valid = additive ? 0 : 1;
+  out.fill(additive ? -1e9 : 0); let cnt = 0;
   if (strict) computeVis(g, p, _vis);
   for (let i = 0; i < g.n; i++) if (g.owner[i] === p && g.army[i] > 1) {
     const r = (i / W) | 0, c = i - r * W;
     for (let d = 0; d < 4; d++) { const rr = r + DR[d], cc = c + DC[d]; if (rr < 0 || rr >= H || cc < 0 || cc >= W) continue;
       const j = rr * W + cc;
       if (strict && g.mount[j] && (_vis[j] || mem.mount[j])) continue;
-      const b = (r * P + c) * 8 + d * 2; out[b] = 1; out[b + 1] = 1; cnt += 2; }
+      const b = (r * P + c) * 8 + d * 2; out[b] = valid; out[b + 1] = valid; cnt += 2; }
   }
   return cnt;
 }

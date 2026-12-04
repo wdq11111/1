@@ -43,7 +43,7 @@ const BUCKETS = [20, 23, 26];
 function bucketOf(v) { for (const b of BUCKETS) if (v <= b) return b; return P; }
 class Sampler {
   constructor(recs, o) { o = o || {}; this.recs = recs; this.p = o.pSample == null ? 0.3 : o.pSample; this.poolSize = o.poolSize || 64;
-    this.imitateAll = !!o.imitateAll; this.rng = mulberry32(o.seed == null ? 1 : o.seed); this.maskTmp = new Uint8Array(NA); this.epochGames = 0;
+    this.imitateAll = !!o.imitateAll; this.rng = mulberry32(o.seed == null ? 1 : o.seed); this.epochGames = 0;
     const crop = o.crop !== false, G = {};
     for (const R of recs) { const hb = crop ? bucketOf(R.h) : P, wb = crop ? bucketOf(R.w) : P, k = hb + 'x' + wb; (G[k] = G[k] || { crop: [hb, wb], recs: [], pool: [] }).recs.push(R); }
     this.groups = Object.values(G); this.cum = []; let c = 0; for (const g of this.groups) { c += g.recs.length; this.cum.push(c); } }
@@ -63,9 +63,9 @@ class Sampler {
       while (!got && !rp.done && guard++ < 400) {
         rp.step((p, s, e, f, t, mem) => {
           if (k >= B || self.rng() >= self.p) return; const g = rp.g, lab = GIO.encodeAction(g.W, s, e, f); if (lab < 0) return;
-          GIO.buildMask(g, p, mem, self.maskTmp, false); if (!self.maskTmp[lab]) return;
-          GIO.buildObs(g, p, mem, x.subarray(k * NT * NC, (k + 1) * NT * NC));
-          const mo = k * NA; for (let j = 0; j < NA; j++) maskAdd[mo + j] = self.maskTmp[j] ? 0 : -1e9;
+          const mask = maskAdd.subarray(k * NA, (k + 1) * NA);
+          GIO.buildMask(g, p, mem, mask, false, true); if (mask[lab] !== 0) return;
+          GIO.buildObs(g, p, mem, x.subarray(k * NT * NC, (k + 1) * NT * NC), true);
           const win = (p === rp.R.winner); labels[k] = lab; wPol[k] = (win || self.imitateAll) ? 1 : 0; vT[k] = win ? 1 : -1; k++; got = true;
         });
       }
