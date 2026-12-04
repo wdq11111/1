@@ -85,12 +85,12 @@ function updateMem(g, p, mem) {
 const L6 = 1 / 6;
 // 构造玩家 p 视角的输入 [26,26,19]（NHWC，写入 out，out 需长度 NT*NC）。返回 [我方总兵, 我方地块, 敌方总兵, 敌方地块, tick]
 const _sc = [0, 0, 0, 0, 0];
-function buildObs(g, p, mem, out, alreadyZero = false) {
+function buildObs(g, p, mem, out, alreadyZero = false, stride = P) {   // stride：输出每行的格数（紧凑裁剪布局时 = 裁剪宽度）
   const W = g.W, n = g.n; if (!alreadyZero) out.fill(0);
   computeVis(g, p, _vis);
   let myA = 0, myT = 0, opA = 0, opT = 0;
   for (let i = 0; i < n; i++) {
-    const r = (i / W) | 0, c = i - r * W, b = (r * P + c) * NC, o = g.owner[i], a = g.army[i], v = _vis[i];
+    const r = (i / W) | 0, c = i - r * W, b = (r * stride + c) * NC, o = g.owner[i], a = g.army[i], v = _vis[i];
     out[b] = 1;
     if (v) out[b + 1] = 1;
     if (o === p) { out[b + 2] = 1; out[b + 10] = Math.log1p(a) * L6; myA += a; myT++; }
@@ -101,9 +101,9 @@ function buildObs(g, p, mem, out, alreadyZero = false) {
     out[b + 7] = g.obst[i]; out[b + 8] = mem.mount[i]; out[b + 9] = mem.city[i];
   }
   for (let q = 0; q < g.generals.length; q++) { const gi = g.generals[q]; if (gi < 0) continue;
-    const r = (gi / W) | 0, c = gi - r * W, b = (r * P + c) * NC; if (_vis[gi]) out[b + 6] = 1; if (q === p) out[b + 13] = 1; }
+    const r = (gi / W) | 0, c = gi - r * W, b = (r * stride + c) * NC; if (_vis[gi]) out[b + 6] = 1; if (q === p) out[b + 13] = 1; }
   const s0 = Math.log1p(myA) / 10, s1 = Math.log1p(opA) / 10, s2 = myT / 200, s3 = opT / 200, s4 = Math.min(g.turn / 1000, 3);
-  for (let r = 0; r < g.H; r++) for (let c = 0; c < W; c++) { const b = (r * P + c) * NC; out[b+14] = s0; out[b+15] = s1; out[b+16] = s2; out[b+17] = s3; out[b+18] = s4; }
+  for (let r = 0; r < g.H; r++) for (let c = 0; c < W; c++) { const b = (r * stride + c) * NC; out[b+14] = s0; out[b+15] = s1; out[b+16] = s2; out[b+17] = s3; out[b+18] = s4; }
   _sc[0] = myA; _sc[1] = myT; _sc[2] = opA; _sc[3] = opT; _sc[4] = g.turn; return _sc;
 }
 // 动作编码 / 解码

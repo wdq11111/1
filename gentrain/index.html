@@ -17,34 +17,42 @@ button{font:inherit;font-weight:600;padding:11px 16px;min-height:44px;border-rad
 .file{display:inline-block;padding:11px 16px;border-radius:12px;background:var(--acc2);color:var(--acc);font-weight:600;min-height:44px;cursor:pointer}.file input{display:none}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.stat{background:var(--bg);border-radius:12px;padding:10px 12px}.stat b{display:block;font-size:20px;font-variant-numeric:tabular-nums}.stat span{font-size:12px;color:var(--mut)}
 canvas{width:100%;height:190px;border-radius:12px;background:var(--bg);display:block}.mut{color:var(--mut);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-#log{width:100%;height:170px;font:12px/1.45 ui-monospace,Menlo,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:10px;resize:vertical}
+#log{width:100%;height:190px;font:12px/1.45 ui-monospace,Menlo,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:10px;resize:vertical}
 .tag{display:inline-block;padding:2px 8px;border-radius:99px;background:var(--acc2);color:var(--acc);font-size:12px;font-weight:600}
-details summary{cursor:pointer;color:var(--mut);font-size:14px}
+details summary{cursor:pointer;color:var(--mut);font-size:14px;margin:6px 0}
+table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;margin-top:8px}td,th{padding:5px 10px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}
 </style>
 </head>
 <body><div class="wrap">
 <h1>将军训练台</h1>
-<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v14</span></div>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v15</span></div>
 
 <div class="card"><h2><span class="n">1</span>载入对局数据</h2>
  <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
-  <button id="btnCached" class="sec">载入缓存数据</button><label>最多载入 <input id="maxGames" type="number" value="5000" min="50" step="500"> 局</label></div>
- <div id="dataInfo" class="mut">还没载入。数据文件在聊天里的 games_top5000.jsonl.gz，先保存到“文件”App，再在这里选择。</div>
+  <button id="btnCached" class="sec">载入缓存数据</button><label>最多载入 <input id="maxGames" type="number" value="20000" min="50" step="1000"> 局</label></div>
+ <div id="dataInfo" class="mut">还没载入。选过一次文件后会缓存在本机，以后点“载入缓存数据”即可。</div>
 </div>
 
-<div class="card"><h2><span class="n">2</span>训练设置</h2>
- <div class="row"><label>模型 <select id="preset"><option value="tiny">tiny（最快）</option><option value="mid" selected>mid（中号，推荐）</option><option value="small">small</option><option value="medium">medium</option><option value="large">large</option></select></label>
-  <label>批大小 <input id="bs" type="number" value="64" min="8" step="8"></label>
-  <label>学习率 <input id="lr" type="number" value="0.001" step="0.0005" min="0.00005"></label>
-  <label>总步数 <input id="total" type="number" value="30000" step="1000" min="100"></label>
-  <label>验证间隔 <input id="valEvery" type="number" value="500" step="100" min="20"></label></div>
- <div class="row"><label>采样率 <input id="psample" type="number" value="0.3" step="0.05" min="0.05" max="1"></label>
-  <label><input id="imitAll" type="checkbox"> 连败者的走法也模仿（默认只学胜者）</label>
-  <label hidden>卷积梯度 <select id="grad"><option value="auto" selected>自动安全选择</option><option value="builtin">TF.js 自带</option><option value="splitk" disabled>FP32 分块反传（small，批 ≤64）</option><option value="custom">自定义 im2col</option><option value="packed">正向卷积算输入梯度</option><option value="cpu" disabled>CPU 稀疏卷积</option><option value="tiled" disabled>旧 WebGPU 分块（已停用）</option></select></label>
-  <label hidden>显存模式 <select id="memMode"><option value="auto" selected>自动（tiny/mid/small 极速 · medium 4 · large 2）</option><option value="autotune">small 保守自动测速（v13）</option><option value="turbo">极速（small/tiny）</option><option value="fast">快速·逐步等待（small/tiny）</option><option value="fixed16" hidden>旧版兼容</option><option value="fixed8">固定 8 个一份</option><option value="fixed4">安全 4 个一份</option><option value="fixed2">极省 2 个一份</option><option value="fixed1">保底 1 个一份</option></select></label>
-  <label hidden>后端 <select id="backendMode"><option value="webgpu">WebGPU</option><option value="webgl">WebGL（备用）</option><option value="cpu">CPU（很慢）</option></select></label></div>
- <div class="row"><button hidden id="btnBench" class="sec" disabled>① 测速</button><button id="btnTrain" disabled>开始训练</button><button id="btnStop" class="stop" disabled>停止</button><button id="btnResume" class="sec" disabled>从存档继续</button></div>
- <div class="mut" id="autoInfo">small 首次训练会自动测速，转用本机通过权重和显存检查的最快方案。测速结果保存在本机。medium 和 large 自动分批。训练时请保持 Safari 在前台。</div>
+<div class="card"><h2><span class="n">2</span>训练</h2>
+ <div class="row"><label>模型 <select id="preset">
+   <option value="deep" selected>deep · 32×6 块 + 全局池化（推荐）</option>
+   <option value="midg">midg · 32×3 块 + 全局池化（更快）</option>
+   <option value="deep48">deep48 · 48×6 块 + 全局池化（更强、更慢）</option>
+   <optgroup label="旧版结构（兼容以前的存档）"><option value="tiny">tiny · 24×2</option><option value="mid">mid · 32×3</option><option value="small">small · 48×4</option><option value="medium">medium · 64×6</option><option value="large">large · 96×8</option></optgroup>
+  </select></label>
+  <label>批大小 <input id="bs" type="number" value="64" min="16" max="256" step="16"></label>
+  <label>总步数 <input id="total" type="number" value="30000" step="1000" min="100"></label></div>
+ <div class="mut" id="modelInfo"></div>
+ <details><summary>更多设置</summary>
+  <div class="row"><label>学习率（批 64 时） <input id="lr" type="number" value="0.001" step="0.0005" min="0.00005"></label>
+   <label>验证间隔（步） <input id="valEvery" type="number" value="500" step="100" min="50"></label>
+   <label>采样率 <input id="psample" type="number" value="0.3" step="0.05" min="0.05" max="1"></label>
+   <label><input id="imitAll" type="checkbox"> 输家的走法也模仿（默认只学赢家）</label></div>
+  <div class="mut">批大小变了，学习率自动按 √(批/64) 缩放。前 100 步预热，之后余弦下降到 10%。梯度范数上限 1。</div>
+ </details>
+ <div class="row"><button id="btnTrain" disabled>开始新训练</button><button id="btnResume" class="sec" disabled>从存档继续</button><button id="btnStop" class="stop" disabled>停止</button><button id="btnBench" class="sec" disabled>测速（各模型）</button></div>
+ <div class="mut">训练时请让 Safari 保持在前台。出错或卡住会自动存档、刷新、接着练。</div>
+ <div id="benchOut"></div>
 </div>
 
 <div class="card"><h2><span class="n">3</span>训练进度</h2>
@@ -52,34 +60,27 @@ details summary{cursor:pointer;color:var(--mut);font-size:14px}
   <div class="stat"><b id="sStep">0</b><span>步数</span></div><div class="stat"><b id="sSps">–</b><span>样本/秒</span></div>
   <div class="stat"><b id="sLoss">–</b><span>训练策略损失</span></div><div class="stat"><b id="sTop1">–</b><span>验证 top-1</span></div>
   <div class="stat"><b id="sTop5">–</b><span>验证 top-5</span></div><div class="stat"><b id="sVal">–</b><span>价值判断准确率</span></div>
-  <div class="stat"><b id="sEpoch">0.00</b><span>遍历数据轮数</span></div><div class="stat"><b id="sMem">–</b><span>显存/内存 MB</span></div></div>
+  <div class="stat"><b id="sEpoch">0.00</b><span>遍历数据轮数</span></div><div class="stat"><b id="sMem">–</b><span>GPU 缓冲 MB</span></div></div>
  <div style="margin-top:10px"><canvas id="chart" width="860" height="380"></canvas></div>
- <div class="mut" id="chartLegend">蓝线：训练损失（平滑） · 绿点：验证 top-1 · 橙点：验证 top-5</div>
+ <div class="mut">蓝线：训练损失（平滑） · 绿点：验证 top-1 · 橙点：验证 top-5（验证集 2048 个样本，和 v10–v14 是同一套题）</div>
 </div>
 
 <div class="card"><h2><span class="n">4</span>对局测试</h2>
- <div class="row"><label>局数 <input id="pgames" type="number" value="8" min="2" step="2"></label><label>最长tick <input id="ptick" type="number" value="1000" min="50" step="100"></label><label>温度 <input id="ptemp" type="number" value="0.7" step="0.1" min="0"></label><button id="btnPlay" class="sec" disabled>模型 vs 随机走法</button></div>
- <div id="playOut" class="mut">用数据里的真实地图，模型和“随机合法走法”对打，最多 1000 tick。用来确认模型确实学到了东西（只看验证准确率不够）。</div>
+ <div class="row"><label>局数 <input id="pgames" type="number" value="8" min="2" step="2"></label><label>最长 tick <input id="ptick" type="number" value="1000" min="50" step="100"></label><label>温度 <input id="ptemp" type="number" value="0.7" step="0.1" min="0"></label><button id="btnPlay" class="sec" disabled>模型 vs 随机走法</button></div>
+ <div id="playOut" class="mut">用数据里的真实地图，模型和“随机合法走法”对打。</div>
 </div>
 
 <div class="card"><h2><span class="n">5</span>模型文件</h2>
- <div class="row"><button id="btnExport" class="sec" disabled>导出权重(.json)</button><label class="file">导入权重<input id="impFile" type="file" accept=".json,application/json"></label><button id="btnSave" class="sec" disabled>存到本机浏览器</button><button id="btnClear" class="sec">清除本机存档</button></div>
+ <div class="row"><button id="btnExport" class="sec" disabled>导出权重(.json)</button><label class="file">导入权重<input id="impFile" type="file" accept=".json,application/json"></label><button id="btnSave" class="sec" disabled>存到本机</button><button id="btnClear" class="sec">清除本机存档</button></div>
  <div id="ckInfo" class="mut">本机存档：检测中…</div>
- <div class="mut">导出的 .json 就是训练成果（把它发回聊天里，我可以接着做评估/转换）。本机存档只存在这个浏览器里，清缓存会丢，重要的结果请导出。</div>
+ <div class="mut">导出的 .json 就是训练成果，格式和以前一样。本机存档只在这个浏览器里，清缓存会丢，重要的结果请导出。</div>
 </div>
 
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
- <details style="margin-top:8px"><summary>环境信息</summary><div id="env" class="mut" style="margin-top:6px"></div></details></div>
+ <details><summary>环境信息</summary><div id="env" class="mut"></div></details></div>
 </div>
-<script src="tf.min.js?v=14"></script>
-<script src="tf-backend-webgpu.min.js?v=14"></script>
-<script src="sim.js?v=14"></script>
-<script src="webgpu-gradient.js?v=14"></script>
-<script src="webgpu-speed.js?v=14"></script>
-<script src="cpu-conv.js?v=14"></script>
-<script src="gm.js?v=14"></script>
-<script src="gpu-budget.js?v=14"></script>
-<script src="bench.js?v=14"></script>
-<script src="auto-speed.js?v=14"></script>
-<script src="app.js?v=14"></script>
+<script src="sim.js?v=15"></script>
+<script src="engine.js?v=15"></script>
+<script src="data.js?v=15"></script>
+<script src="app.js?v=15"></script>
 </body></html>
