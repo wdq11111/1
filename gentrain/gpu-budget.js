@@ -23,8 +23,11 @@ function install(backend, onLimit) {
   };
   bm.gioBudget = state; return state;
 }
-async function fence(backend) {
+function submit(backend) {
   if (backend.commandEncoder) { backend.endComputePassEncoder(); backend.submitQueue(); }
+}
+async function fence(backend) {
+  submit(backend);
   await backend.device.queue.onSubmittedWorkDone();
 }
 // Only called after fence resolves. Retain compatible empty pools: TF.js releaseBuffer
@@ -41,6 +44,21 @@ async function drain(backend, cap = Infinity, cancelled) {
   bm.numFreeBuffers -= count; bm.numBytesAllocated -= freed;
   return freed;
 }
-const api = { MiB, install, fence, drain };
+// Submissions on one WebGPU queue execute in order. Reuse within that queue is safe
+// after TF submits. Destruction and trimming still require a completed fence.
+function microBarrier(backend, plan, wait) {
+  if (!backend || !(plan.burst > 1)) return wait;
+  let pending = 0;
+  return async (phase, end, total) => {
+    if (phase === 'micro' && ++pending < plan.burst && end < total &&
+        backend.bufferManager.numBytesAllocated <= plan.cap * MiB) {
+      submit(backend);
+      return;
+    }
+    pending = 0;
+    await wait(phase, end, total);
+  };
+}
+const api = { MiB, install, fence, drain, microBarrier };
 if(typeof module !== 'undefined' && module.exports) module.exports=api; else root.GIOGpuBudget=api;
 })(globalThis);

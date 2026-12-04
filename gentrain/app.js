@@ -14,7 +14,10 @@ function gpuState() {
   let m = {}, peak = {}; try { m = tf.memory(); peak = (tf.getBackend() === 'webgpu' && tf.backend().bufferManager.gioBudget) || {}; } catch (e) {}
   return (T.cfg ? T.cfg.name + ' ' : '') + 'step ' + T.step + ' | ' + tf.getBackend() + ' | 张量 ' + m.numTensors + ' | 张量字节 ' + mb(m.numBytes) + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 峰值在用 ' + mb(peak.peakUsed) + ' / 已分配 ' + mb(peak.peakAllocated) + ' | 拒绝分配 ' + (peak.denied || 0) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
 }
-const VERSION = 'v12';
+const VERSION = 'v13';
+let smallRoute = null, recoveryMode = null, tuningAbort = null;
+const editedSettings = new Set();
+const isSmallGPU = cfg => cfg?.C === 48 && cfg.N === 4 && tf.getBackend() === 'webgpu';
 function hbLoad() { try { return JSON.parse(localStorage.getItem('gio_hb') || 'null'); } catch (e) { return null; } }
 function heartbeat(tag) {          // 心跳写进 localStorage：页面被系统直接杀掉时，刷新后还能看到最后的显存记录
   const st = (tag ? tag + ' | ' : '') + gpuState(); dbg.push(st); if (dbg.length > 8) dbg.shift();
@@ -58,7 +61,7 @@ async function gpuBarrier(plan, phase, end, total) {
   await yieldNow();
 }
 async function takeSnap() {
-  const s = await GM.snapshot(T.model, T.trainer, T.trainer?.name === 'splitk');
+  const s = await GM.snapshot(T.model, T.trainer);
   T.snap = Object.assign(s, { step: T.step, samples: T.samples, ema: T.ema, cfg: T.cfg, hist: T.hist.slice(-600), valHist: T.valHist.slice() }); return T.snap;
 }
 
@@ -80,7 +83,12 @@ function refreshButtons() {
 // ---------- 后端 ----------
 async function initBackend() {
   let pref = null; try { pref = localStorage.getItem('gio_backend'); } catch (e) {}
-  const order = pref === 'cpu' ? ['cpu'] : pref === 'webgl' ? ['webgl', 'cpu'] : ['webgpu', 'webgl', 'cpu'];
+  // Old sessions can contain a manually selected slow backend. Preserve an actual
+  // recovery fallback, otherwise prefer WebGPU whenever this browser supports it.
+  const recovering = autoGet();
+  const otherModel = recovering?.settings?.preset && recovering.settings.preset !== 'small';
+  const useFallback = pref === 'webgl' && (otherModel || recoveryMode === 'fixed1');
+  const order = otherModel && pref === 'cpu' ? ['cpu'] : useFallback ? ['webgl', 'cpu'] : ['webgpu', 'webgl', 'cpu'];
   for (const b of order) {
     try {
       if (b === 'webgpu' && !navigator.gpu) continue;
@@ -136,13 +144,17 @@ async function loadData(f) {
 
 // ---------- 模型 ----------
 function newModel(cfg) {
+  smallRoute = null;
   if (T.model) { T.model.dispose(); T.model = null; } if (T.trainer) { try { T.trainer.dispose(); } catch (e) {} T.trainer = null; }
-  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH }); T.model = GM.buildModel(cfg); T.trainer = mkTrainer(); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.snap = null; T.durable = false;
+  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH });
+  // A previous small run can leave a lower hard cap on this same device.
+  if (tf.getBackend() === 'webgpu') installBudget().hard = memPlan(cfg).hard * GIOGpuBudget.MiB;
+  T.model = GM.buildModel(cfg); T.trainer = mkTrainer(); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.snap = null; T.durable = false;
   log('新建模型 C=' + cfg.C + ' N=' + cfg.N + '，参数 ' + (GM.paramCount(T.model) / 1e3).toFixed(0) + 'k');
 }
 function gradKind(cfg = T.cfg) {
+  if (isSmallGPU(cfg)) return smallRoute?.kind || 'builtin';
   const mode = $('grad').value, b = tf.getBackend();
-  if (mode === 'splitk' && splitkQualified(cfg, batchSize(), memPlan(cfg))) return 'splitk';
   if (mode === 'cpu' && b !== 'cpu' || mode === 'tiled' && b !== 'webgpu' || mode === 'splitk' || !mode || mode === 'auto') return b === 'cpu' ? 'cpu' : cfg && cfg.C * cfg.N > 192 ? 'packed' : b === 'webgpu' ? 'builtin' : 'custom';
   return mode;
 }
@@ -151,14 +163,8 @@ function canSplitk(cfg, bs) {
   return !!cfg && cfg.C === 48 && cfg.N === 4 && bs <= 64 &&
     tf.getBackend() === 'webgpu' && GIOWebGPUSpeed.available(tf);
 }
-let qualification = null;
-const qualificationKey = (bs, plan) => [bs, plan.micro, plan.crop, !!plan.turbo].join('/');
-function splitkQualified(cfg, bs, plan) {
-  return canSplitk(cfg, bs) && qualification && qualification.device === tf.backend().device &&
-    qualification.key === qualificationKey(bs, plan);
-}
-// Explicit fast mode remains available for small/tiny, but never bypasses the
-// conservative medium/large cap. Logical batch and model dimensions stay unchanged.
+// Legacy and recovery plans. Small WebGPU runs negotiate their own stricter
+// memory limit using the fixed4 reference.
 const PLANS = {
   turbo: { name: '极速（裁剪尺寸，每 10 步同步一次）', crop: true, micro: 0, valBs: 64, cap: 768, hard: 1152, turbo: true },
   fast: { name: '快速（裁剪尺寸，逐步等待）', crop: true, micro: 0, valBs: 16, cap: 512, hard: 1024 },
@@ -169,6 +175,10 @@ const PLANS = {
   fixed1: { name: '保底 26×26 / 1', crop: false, micro: 1, valBs: 1, cap: 256, hard: 512 }
 };
 function memPlan(cfg) {
+  if (cfg?.C === 48 && cfg.N === 4 && recoveryMode) return PLANS[recoveryMode] || PLANS.fixed4;
+  if (cfg?.C === 48 && cfg.N === 4) {
+    return isSmallGPU(cfg) && smallRoute ? GIOAutoSpeed.plan(smallRoute) : PLANS.fixed4;
+  }
   const m = $('memMode').value || 'auto', big = cfg && cfg.C * cfg.N > 192, large = cfg && cfg.C >= 96;
   let p = PLANS[m] || (big ? PLANS[large ? 'fixed2' : 'fixed4'] : PLANS.turbo);
   if (big && (!p.micro || p.micro > (large ? 4 : 8))) p = PLANS[large ? 'fixed2' : 'fixed4'];
@@ -223,7 +233,11 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && T.r
 const STALL_MS = 60000;           // 60 秒步数不动就算卡死（正常一步不到 1 秒）
 const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'grad', 'memMode'];
 function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.imitAll = $('imitAll').checked; return o; }
-function applySettings(o) { if (!o) return; SETTING_IDS.forEach(k => { if (o[k] != null) $(k).value = o[k]; }); if (o.imitAll != null) $('imitAll').checked = o.imitAll; }
+function applySettings(o) { if (!o) return; SETTING_IDS.forEach(k => {
+  if (k === 'grad') $(k).value = 'auto';
+  else if (k === 'memMode') $(k).value = o.preset !== 'small' && ['fixed1','fixed2','fixed4'].includes(o[k]) ? o[k] : 'auto';
+  else if (o[k] != null) $(k).value = o[k];
+}); if (o.imitAll != null) $('imitAll').checked = o.imitAll; }
 function autoGet() { try { return JSON.parse(localStorage.getItem('gio_auto') || 'null'); } catch (e) { return null; } }
 function autoSet(o) { try { localStorage.setItem('gio_auto', JSON.stringify(o)); } catch (e) {} }
 function autoOff() { const a = autoGet(); if (a) { a.on = 0; autoSet(a); } }
@@ -241,7 +255,7 @@ function startWatchdog() {
 }
 function stopWatchdog() { if (wdTimer) { clearInterval(wdTimer); wdTimer = null; } }
 async function autoRestart(reason) {
-  if (restarting) return; restarting = true; T.running = false; stopWatchdog(); stopWake(); refreshButtons();
+  if (restarting) return; restarting = true; tuningAbort?.abort(); T.running = false; stopWatchdog(); stopWake(); refreshButtons();
   log('⚠ ' + reason + ' | ' + gpuState()); heartbeat('恢复：' + reason);
   const a = autoGet() || {}; a.why = reason + ' | ' + gpuState(); a.failedBackend = tf.getBackend(); a.failedVersion = VERSION; a.on = T.durable && D.cached && !T.stopRequested ? 1 : 0; autoSet(a);
   // Checkpoints are committed before the first update and periodically thereafter.
@@ -254,7 +268,7 @@ async function autoResumeIfNeeded() {
   let c = null; try { c = await idbGet('ckpt'); } catch (e) {}
   if (!c) { log('上次训练没有正常结束，但本机没有存档，没法续跑。'); autoOff(); return; }
   a.tries = (c.step > (a.lastStep == null ? -1 : a.lastStep)) ? 1 : (a.tries || 0) + 1; a.lastStep = c.step; a.restarts = (a.restarts || 0) + 1;
-  if (a.tries > 4 || (a.restarts || 0) > 8) { log('✖ 自动恢复次数已达上限，保留存档。请手动选择更省的显存模式或 WebGL 后端再继续。'); a.on = 0; autoSet(a); return; }
+  if (a.tries > 4 || (a.restarts || 0) > 8) { log('✖ 自动恢复次数已达上限，保留存档。可从最近的本机存档继续。'); a.on = 0; autoSet(a); return; }
   autoSet(a);
   if (a.why) log('上次中断原因：' + a.why); a.why = ''; autoSet(a);
   log('⟳ 检测到上次训练中断（第 ' + a.restarts + ' 次自动续跑），正在从第 ' + c.step + ' 步恢复 …');
@@ -267,78 +281,73 @@ async function autoResumeIfNeeded() {
 
 async function trainLoop() {
   if (T.running || T.finishing || restarting) return;
+  smallRoute = null;
   T.running = true; T.stopRequested = false; T.gpuLost = false; T.t0 = performance.now(); T.trims = 0; dbg.length = 0; T.snap = null; refreshButtons();
   const bs = batchSize(), base = parseFloat($('lr').value) || 1e-3;
   $('bs').value = bs; T.total = parseInt($('total').value) || 30000;
   const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
   let plan = memPlan(T.cfg);
   const barrier = (phase, end, total) => gpuBarrier(plan, phase, end, total);
+  let actualStart = 0, initialSamples = T.samples, committedStep = -1, committedValCount = -1;
   let lastCk = T.step, tPrev = performance.now(), sPrev = T.step, failed = false; T.tWin = performance.now(); T.tWinStep = T.step; T.tSample = 0;
   try {
-    // A previous listener must not restart the page on a scoped qualification
-    // error. Install the live training listener after selecting the trainer.
     devGen++;
     heartbeatStart(); heartbeat('初始化 ' + plan.name); startWatchdog(); await startWake();
-    if ($('grad').value === 'splitk') await qualifySplitk(T.cfg, bs, plan);
     await ensureTrainer();
-    const accelerated = T.trainer.name === 'splitk';
-    if (accelerated) plan = GIOTrainerBench.speedPlan(plan, T.trainer.name);
-    const shapePlan = accelerated ? { ...plan, cap: Math.min(304, plan.cap) } : plan;
-    const shapeEpochs = new Map();
     if (tf.getBackend() === 'webgpu') { const b = installBudget(); b.hard = plan.hard * GIOGpuBudget.MiB; b.peakUsed = gpuUsed(); b.peakAllocated = gpuAlloc(); b.denied = 0; }
     watchDevice();
     const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: Date.now() & 0xffff, crop: plan.crop });
-    const valSet = ensureValSet();
-    log('开始训练：' + T.cfg.name + '，逻辑批 ' + bs + '，实际分批 ' + Math.min(bs, plan.micro || bs) + '，梯度 ' + T.trainer.name + '，显存模式 ' + plan.name + '，GPU 缓冲上限 ' + plan.hard + ' MiB');
-    await gpuBarrier(shapePlan, 'startup', 0, 0);
-    if (accelerated) { const b = installBudget(); b.peakUsed = gpuUsed(); b.peakAllocated = gpuAlloc(); }
+
+    await gpuBarrier(isSmallGPU(T.cfg) ? { ...plan, cap: 0 } : plan, 'startup', 0, 0);
     await takeSnap();
     // First save must be durable before enabling automatic recovery. It includes Adam.
     const saved = await saveCkpt(true, true); T.durable = saved || T.durable;
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: T.durable && D.cached && !T.stopRequested ? 1 : 0, v9: 1, settings: getSettings(), data: !!D.cached, failedBackend: null, failedVersion: null, safeMode: null, forceAutoGrad: false }));
+    if (saved) { committedStep = T.step; committedValCount = T.valHist.length; }
     if (!saved) log('⚠ 初始存档写入失败，本次不会自动续训；请先导出权重或检查浏览器存储。');
+    if (isSmallGPU(T.cfg) && !recoveryMode && T.running && T.step < T.total) {
+      await autoSmall(bs);
+      if (restarting) return;
+      plan = memPlan(T.cfg);
+      if (T.running) await ensureTrainer();
+      if (smallRoute) await GIOGpuBudget.drain(tf.backend(), 0);
+    }
+    // Queue boundaries during training match the qualified candidate.
+    const microBarrier = plan.burst ? GIOGpuBudget.microBarrier(tf.backend(), plan, barrier) : barrier;
+    const valSet = ensureValSet();
+    if ($('autoInfo')) $('autoInfo').textContent = '当前方案 · ' + T.trainer.name + ' · ' + plan.name;
+    log('开始训练：' + T.cfg.name + '，逻辑批 ' + bs + '，实际分批 ' + Math.min(bs, plan.micro || bs) + '，梯度 ' + T.trainer.name + '，显存模式 ' + plan.name + '，GPU 缓冲上限 ' + Number(plan.hard.toFixed(2)) + ' MiB');
+    actualStart = performance.now(); tPrev = actualStart; T.tWin = actualStart; T.spsEma = 0;
     while (T.running && T.step < T.total) {
       while (document.hidden && T.running) { touch(); await sleep(500); }
       if (!T.running) break;
-      const tS0 = performance.now(); const raw = S.nextBatch(bs); T.tSample = (T.tSample || 0) + performance.now() - tS0; T.lastShape = [Math.min(bs, plan.micro || bs), ...raw.crop, GIO.NC].join('×');
-      // A newly encountered shape may need a full set of buffers while the
-      // inactive shape's pool is still resident. Leave room before dispatch.
-      if (accelerated && shapeEpochs.get(T.lastShape) !== T.trims) {
-        const pixels = Math.min(bs, plan.micro || bs) * raw.crop[0] * raw.crop[1];
-        // A full 64 x 26 x 26 step allocated 381 MiB in the WebGPU test.
-        // Reserve 400 MiB at that shape and scale the spatial portion.
-        const reserve = Math.ceil(32 + 368 * pixels / (64 * GIO.NT));
-        const cap = Math.min(plan.cap, plan.hard - reserve);
-        if (gpuAlloc() > cap * GIOGpuBudget.MiB) await gpuBarrier({ ...plan, cap }, 'shape', bs, bs);
-      }
-      const beforeStepTrims = T.trims;
+      const tS0 = performance.now(); const raw = S.nextBatch(bs); if (plan.shape) raw.crop = plan.shape; T.tSample = (T.tSample || 0) + performance.now() - tS0; T.lastShape = [Math.min(bs, plan.micro || bs), ...raw.crop, GIO.NC].join('×');
       let r, p = null, g, v;
       if (plan.turbo) {
         // 极速：连续提交，不逐步等 GPU；每 10 步读一次损失并做一次 GPU 栅栏（显存护栏仍在每次分配前生效）
-        let sync = T.step < 10 || (T.step + 1) % 10 === 0 || T.step + 1 === T.total;
+        const sync = T.step < 10 || (T.step + 1) % 10 === 0 || T.step + 1 === T.total;
         const tt = GM.toTensors(raw);
         try { r = T.trainer.step(tt, lrAt(T.step, base, T.total), 1); } finally { tf.dispose(Object.values(tt)); }
-        if (accelerated && gpuAlloc() >= plan.cap * GIOGpuBudget.MiB) sync = true;
         try { if (sync) [p, v, g] = await GM.readStep(r, tf.getBackend() === 'webgpu'); } finally { tf.dispose(r); r = null; }
         if (sync) { if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档'); await barrier('update', bs, bs); }
       } else {
         try {
-          r = await T.trainer.stepBounded(raw, lrAt(T.step, base, T.total), 1, { barrier, before: (start, end, total) => { if (restarting || T.gpuLost) throw Error('GPU restart pending'); if (T.step < 10 || start === 0) heartbeat('开始分批 ' + start + '-' + end + '/' + total); } });
-          [p, v, g] = await GM.readStep(r, accelerated);
+          r = await T.trainer.stepBounded(raw, lrAt(T.step, base, T.total), 1, { barrier: microBarrier, before: (start, end, total) => { if (restarting || T.gpuLost) throw Error('GPU restart pending'); if ((!plan.burst && T.step < 10 || start === 0) && start < total) heartbeat('开始分批 ' + start + '-' + end + '/' + total); } });
+          [p, v, g] = await GM.readStep(r, false);
           if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档');
         } finally { if (r) tf.dispose(r); }
       }
       if (restarting || T.gpuLost) return;
-      if (accelerated && beforeStepTrims === T.trims) shapeEpochs.set(T.lastShape, T.trims);
       T.step++; T.samples += bs; touch(); if (p != null) T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05;
       if (T.step <= 10 || T.step % 10 === 0 || T.step === T.total) { T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); const now = performance.now(); const sps = (T.step - sPrev) * bs / Math.max(0.001, (now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step; refreshStats(); heartbeat('步已完成'); if (T.step % 50 === 0 || T.step <= 10) drawChart(); }
       if (T.step <= 5 || T.step % 100 === 0) log('第 ' + T.step + ' 步 | loss ' + fmt(p) + ' | ' + gpuState());
       if (T.step % 100 === 0) { const now = performance.now(), n = T.step - (T.tWinStep || 0); if (T.tWin && n > 0) log('耗时拆解（最近 ' + n + ' 步）：每步共 ' + ((now - T.tWin) / n).toFixed(0) + ' ms，其中 CPU 准备数据 ' + (T.tSample / n).toFixed(0) + ' ms，其余（GPU 计算/等待/存档/验证）' + ((now - T.tWin - T.tSample) / n).toFixed(0) + ' ms'); T.tWin = now; T.tWinStep = T.step; T.tSample = 0; }
-      if (T.step === 1 || T.step === 5 || T.step === 10 || T.step - lastCk >= SNAP_EVERY || T.step === T.total) { heartbeat('存档开始'); await takeSnap(); if (await saveCkpt(true, true)) { lastCk = T.step; T.durable = true; } touch(); heartbeat('存档结束'); }
+      if (T.step === 1 || T.step === 5 || T.step === 10 || T.step - lastCk >= SNAP_EVERY || T.step === T.total) { heartbeat('存档开始'); await takeSnap(); if (await saveCkpt(true, true)) { lastCk = committedStep = T.step; committedValCount = T.valHist.length; T.durable = true; } touch(); heartbeat('存档结束'); }
       if (T.running && T.step % valEvery === 0 && valSet) {
-        if (accelerated && gpuAlloc() > shapePlan.cap * GIOGpuBudget.MiB) await gpuBarrier(shapePlan, 'pre-validation', 0, 0);
+        if (smallRoute) await GIOGpuBudget.drain(tf.backend(), 0);
         heartbeat('验证开始'); const ev = await GM.evaluate(T.model, valSet, barrier, () => T.stopRequested); if (!ev) break; T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
         log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '%'); refreshStats(); drawChart(); touch(); heartbeat('验证结束');
+        if (smallRoute) await GIOGpuBudget.drain(tf.backend(), 0);
       }
       await yieldNow();
     }
@@ -348,7 +357,11 @@ async function trainLoop() {
   } finally {
     if (!restarting) {
       T.running = false; T.finishing = true; refreshButtons(); stopWake(); autoOff(); touch();
-      try { if (!failed) { await takeSnap(); await saveCkpt(true, true); } } catch(e) { log('最后一次存档失败，保留上一次存档：' + (e.message || e)); }
+      try { if (!failed && (committedStep !== T.step || committedValCount !== T.valHist.length)) { await takeSnap(); await saveCkpt(true, true); } } catch(e) { log('最后一次存档失败，保留上一次存档：' + (e.message || e)); }
+      if (actualStart && T.samples > initialSamples) {
+        const sps = 1000 * (T.samples - initialSamples) / (performance.now() - actualStart);
+        log('本次实际训练 ' + sps.toFixed(1) + ' 样本/秒（' + (T.samples - initialSamples) + ' 个样本，含采样、期间存档和验证，首次测速另计）');
+      }
       stopWatchdog(); if (restarting) return; heartbeatEnd(); T.finishing = false; drawChart(); refreshStats(); log(T.step >= T.total ? '训练完成' : '已停止（第 ' + T.step + ' 步）'); refreshButtons();
     }
   }
@@ -358,13 +371,16 @@ function gpuAlloc() { try { return tf.backend().bufferManager.numBytesAllocated;
 function onTrain() { if (T.running || T.finishing || T.busy || restarting) return; try { if (!T.model || T.cfg.name !== $('preset').value || T.fresh !== false || T.step >= (parseInt($('total').value) || 30000)) { newModel(currentCfg()); } T.fresh = false; autoSet({on:0,tries:0,restarts:0}); trainLoop(); } catch(e) { log('启动训练失败（保留旧存档）：'+(e.message||e)); refreshButtons(); } }
 
 const BENCH_STALL_MS = 25000;
-function benchWorker(options, checked) {
+function benchWorker(options, checked, signal) {
   return new Promise((resolve, reject) => {
     let worker;
     try { worker = new Worker('bench-worker.js?v=' + VERSION.slice(1)); }
     catch (e) { resolve({ unsupported: String(e.message || e) }); return; }
-    let timer, phase = '启动 Worker', started = false;
+    let timer, phase = '启动 Worker', started = false, settled = false;
+    const cancel = () => finish(Error('测速已停止'));
     const finish = (error, data) => {
+      if (settled) return;
+      settled = true; signal?.removeEventListener('abort', cancel);
       clearTimeout(timer);
       worker.terminate();
       if (error) reject(error); else resolve(data);
@@ -378,7 +394,12 @@ function benchWorker(options, checked) {
       }, BENCH_STALL_MS);
     };
     worker.onmessage = ({ data }) => {
-      if (data.type === 'progress') { started = true; phase = data.phase; arm(); }
+      if (data.type === 'progress') {
+        if (T.running) touch();
+        started = true; phase = data.phase; arm();
+        if (options.autoTune && $('autoInfo')) $('autoInfo').textContent =
+          '自动测速 · ' + options.kind + ' / 每份 ' + options.plan.micro + ' · ' + phase;
+      }
       else if (data.type === 'checked') checked(data.check, data.diff);
       else if (data.type === 'done') finish(null, data);
       else if (data.type === 'unsupported') finish(null, { unsupported: data.reason });
@@ -390,10 +411,95 @@ function benchWorker(options, checked) {
       if (started) finish(Error(reason)); else finish(null, { unsupported: reason });
     };
     worker.onmessageerror = () => finish(Error('Worker 消息无法解码'));
+    if (signal?.aborted) { cancel(); return; }
+    signal?.addEventListener('abort', cancel, { once: true });
     arm();
     try { worker.postMessage({ ...options, submitBatch: tf.env().get('WEBGPU_DEFERRED_SUBMIT_BATCH_SIZE') }); }
     catch (e) { finish(e); }
   });
+}
+async function autoSmall(bs) {
+  if (bs > 64) { log('逻辑批超过 64，使用安全 4。'); return; }
+  // A single spatial shape avoids growing the pool for up to nine buckets.
+  // Including every training map preserves the v12 fixed4 sample stream exactly.
+  const shape = D.train.reduce((size, r) => [Math.max(size[0], r.h), Math.max(size[1], r.w)], [1, 1]).map(GM.bucketOf);
+  const sampleRate = parseFloat($('psample').value) || 0.3;
+  const checkLR = Math.max(1e-3, parseFloat($('lr').value) || 1e-3);
+  const dataset = GM.hashStr(D.train.map(r => r.id + ':' + r.nmoves).join('/'));
+  const key = JSON.stringify([VERSION, tf.version_core, navigator.userAgent, T.adapter, bs, shape,
+    dataset, sampleRate, !!$('imitAll').checked, checkLR]);
+  let cache;
+  try { cache = JSON.parse(localStorage.getItem('gio_v13_speed')); } catch (_) {}
+  if (cache?.key === key && GIOAutoSpeed.valid(cache.route, bs, shape) &&
+      (cache.route.kind === 'builtin' || canSplitk(T.cfg, bs))) {
+    smallRoute = cache.route;
+    // Only free, fenced buffers from earlier page activity can precede this run.
+    await GIOGpuBudget.drain(tf.backend(), 0);
+    installBudget().hard = smallRoute.limit;
+    log('使用本机已测方案 ' + smallRoute.kind + ' / ' + smallRoute.micro);
+    return;
+  }
+  const snap = T.snap, cfg = T.cfg;
+  tuningAbort = new AbortController();
+  const sampler = new GM.Sampler(D.train, { seed: 137, poolSize: 16, pSample: sampleRate, crop: false, imitateAll: $('imitAll').checked });
+  const raw = sampler.nextBatch(bs);
+  const next = sampler.nextBatch(bs);
+  const backend = tf.backend();
+  const active = () => T.running && !T.gpuLost && !restarting;
+  let isolated = typeof Worker !== 'undefined';
+  log('首次自动测速：使用独立对局批和临时权重。');
+  T.trainer.dispose(); T.model.dispose(); T.model = T.trainer = null;
+  try {
+    await GIOGpuBudget.drain(backend, 0);
+    if (gpuAlloc() > 0) throw Error('页面仍占用 GPU 缓冲，保留安全 4');
+    async function trial(route, reference) {
+      if (!active()) throw Error('训练已停止');
+      let check, diff;
+      const checkRaw = { ...raw, crop: route.shape };
+      const options = { cfg, kind: route.kind, plan: GIOAutoSpeed.plan(route), autoTune: true,
+        initialState: { w: snap.w, adam: snap.adam }, checkRaw, checkBatches: [checkRaw, { ...next, crop: route.shape }], checkSteps: 2, reference,
+        timedRaw: { ...next, crop: route.shape }, lr: checkLR, warm: 1, timed: 3 };
+      const checked = (c, d) => { check = c; diff = d; };
+      let r;
+      if (isolated) {
+        r = await benchWorker(options, checked, tuningAbort.signal);
+        if (r.unsupported) { const e = Error(r.unsupported); e.noWorker = true; throw e; }
+      } else {
+        try { r = await benchOnPage(options, checked, tuningAbort.signal); }
+        catch (e) { if (active()) e.pageFailure = true; throw e; }
+      }
+      return { stats: r.stats, check, diff };
+    }
+    const choose = () => GIOAutoSpeed.choose({ bs, shape: isolated ? shape : [26, 26],
+      splitk: isolated && canSplitk(cfg, bs), maxMicro: isolated ? 64 : 4, trial, active, log });
+    let route;
+    try { route = await choose(); }
+    catch (e) {
+      if (!e.noWorker || !active()) throw e;
+      isolated = false;
+      log('此浏览器的 Worker 无法使用 WebGPU，在页面上比较安全 4 的两种等待方式。');
+      route = await choose();
+    }
+    if (active()) {
+      smallRoute = route;
+      try { localStorage.setItem('gio_v13_speed', JSON.stringify({ key, route })); } catch (_) {}
+    }
+  } catch (e) {
+    if (!isolated && (e.pageFailure || e.deviceUncertain)) {
+      await autoRestart('页面设备测速中断：' + (e.message || e)); return;
+    }
+    log('自动测速结束，使用安全 4：' + (e.message || e));
+  } finally {
+    tuningAbort = null;
+    if (!restarting) {
+      await GIOGpuBudget.drain(backend, 0);
+      installBudget().hard = smallRoute?.limit || PLANS.fixed4.hard * GIOGpuBudget.MiB;
+      T.model = GM.buildModel(cfg); T.trainer = mkTrainer();
+      GM.restoreSnapshot(T.model, T.trainer, snap);
+      await GIOGpuBudget.drain(backend, 0);
+      touch();
+    }
+  }
 }
 async function benchDeadline(run) {
   let timer, done = false, rejectDeadline;
@@ -414,27 +520,17 @@ async function benchDeadline(run) {
   try { return await Promise.race([job, deadline]); }
   finally { done = true; clearTimeout(timer); }
 }
-function benchOnPage(options, checked) {
-  return benchDeadline(hooks => GIOTrainerBench.run(tf, GM, GIOGpuBudget, options, { ...hooks, checked }));
+function benchOnPage(options, checked, signal) {
+  return benchDeadline(hooks => GIOTrainerBench.run(tf, GM, GIOGpuBudget, options, {
+    ...hooks, checked, cancelled: () => hooks.cancelled() || signal?.aborted,
+    progress(phase) {
+      hooks.progress(phase);
+      if (options.autoTune && $('autoInfo')) $('autoInfo').textContent = '自动测速 · ' + phase;
+    }
+  }));
 }
 function checkBatch(bs, plan) {
   return new GM.Sampler(D.train, { seed: 17, poolSize: 16, crop: plan.crop, imitateAll: true }).nextBatch(Math.min(4, bs));
-}
-async function qualifySplitk(cfg, bs, plan) {
-  if (splitkQualified(cfg, bs, plan)) return;
-  const fallback = reason => { log('splitk 跳过，使用自动安全路径：' + reason); $('grad').value = 'auto'; };
-  if (!canSplitk(cfg, bs)) { fallback('需要 WebGPU、small 与批大小 ≤64'); return; }
-  try {
-    const opts = { cfg, plan, checkRaw: checkBatch(bs, plan) };
-    const { check } = await benchOnPage({ ...opts, kind: 'builtin' });
-    const { diff } = await benchOnPage({ ...opts, kind: 'splitk', reference: check });
-    const report = GIOTrainerBench.checkDiff(diff);
-    qualification = { device: tf.backend().device, key: qualificationKey(bs, plan) };
-    log('训练设备 FP32 自检通过 · ' + report);
-  } catch (e) {
-    fallback(e.message || e);
-    if (e.deviceUncertain) throw e;  // let the existing checkpoint recovery refresh a stalled device
-  }
 }
 async function onBench() {
   if (T.busy || T.running || T.finishing || restarting || !D.train.length) return;
@@ -475,7 +571,6 @@ async function onBench() {
           result = null;
         }
         if (!result) result = await benchOnPage(options, checked);
-        if (kind === 'splitk' && !useWorker) qualification = { device: tf.backend().device, key: qualificationKey(bs, plan) };
         const { ms, sps, peakUsed, peakAllocated } = result.stats;
         rows.push({ kind, sps });
         log(kind + ' · ' + ms.toFixed(2) + ' ms/步 · ' + sps.toFixed(1) + ' 样本/秒' +
@@ -497,6 +592,7 @@ async function onBench() {
 async function onPlay() {
   setBusy(true); $('playOut').textContent = '对局中…（每局最多 1000 tick）';
   try {
+    if (isSmallGPU(T.cfg)) await GIOGpuBudget.drain(tf.backend(), 0);
     const pool = D.val.length ? D.val : D.train, n = parseInt($('pgames').value) || 8, temp = parseFloat($('ptemp').value);
     const t0 = performance.now(), r = await GM.playVsRandom(T.model, pool, n, { temp: isNaN(temp) ? 0.7 : temp, seed: (Date.now() & 0xffff), maxTick: parseInt($('ptick').value) || 1000, batchSize: memPlan(T.cfg).valBs, barrier: (phase,end,total) => gpuBarrier(memPlan(T.cfg),phase,end,total) });
     const msg = '模型 vs 随机：胜 ' + r.win + ' / 负 ' + r.lose + ' / 超时领先 ' + r.timeoutAhead + ' / 超时落后 ' + r.timeoutBehind + '（共 ' + r.n + ' 局，平均 ' + r.ticks + ' tick，' + ((performance.now() - t0) / 1000).toFixed(0) + ' 秒）';
@@ -532,11 +628,19 @@ async function probeCkpt() {
 }
 async function onResume(automatic = false) {
   if (T.running || T.finishing || T.busy || restarting) return;
-  try { const c = await idbGet('ckpt'); if (!c) return; newModel(c.cfg); GM.importWeights(T.model, c.json); T.durable = true; archNote(c.cfg); let adamOk = false;
+  setBusy(true);
+  try { const c = await idbGet('ckpt'); if (!c) return;
+    if (automatic !== true && c.settings) {
+      const settings = { ...c.settings }, current = getSettings();
+      for (const k of editedSettings) settings[k] = current[k];
+      applySettings(settings);
+    }
+    newModel(c.cfg); GM.importWeights(T.model, c.json); T.durable = true; archNote(c.cfg); let adamOk = false;
     if (c.adam && T.trainer.opt && T.trainer.opt.importState) { try { T.trainer.opt.importState(c.adam); adamOk = true; } catch (e) { log('Adam 动量没能恢复：' + (e.message || e)); } }
     T.step = c.step; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.fresh = false;
     if (T.hist.length) T.ema = T.hist[T.hist.length - 1].l; $('preset').value = c.cfg.name in GM.PRESETS ? c.cfg.name : $('preset').value; log('已从存档恢复到第 ' + T.step + ' 步' + (adamOk ? '（含 Adam 动量）' : '（旧存档没有 Adam 动量）')); drawChart(); refreshStats(); refreshButtons(); if (automatic !== true) autoSet({on:0,tries:0,restarts:0}); trainLoop(); }
   catch (e) { autoOff(); log('✖ 恢复失败：' + (e.message || e)); }
+  finally { setBusy(false); }
 }
 async function saveFile(name, text) {
   let dl = null; try { dl = window.claude && window.claude.use ? await window.claude.use('downloads') : null; } catch (e) {}
@@ -561,28 +665,55 @@ async function onClear() { const b = $('btnClear'); if (!clearArmed) { clearArme
 
 // ---------- 启动 ----------
 function prepareRecovery() {
-  const a = autoGet(), hb = hbLoad(); if (!a || !a.on) return;
-  const old = a.v9 !== 1;
-  if (old) { a.tries=0; a.restarts=0; a.safeMode='auto'; a.forceAutoGrad=true; }
-  else if (a.cleanExit && Date.now() - a.cleanExit < 30 * 60 * 1000 && a.failedVersion !== VERSION) {
-    // 用户自己刷新/关闭页面（浏览器发出了 pagehide）：不是崩溃，不降档，按原设置续跑
-    a.tries = 0; a.safeMode = null; a.why = (a.why ? a.why + ' | ' : '') + '上次是手动刷新/关闭页面，按原设置继续';
+  const a = autoGet(), hb = hbLoad();
+  if (!a || (!a.on && a.failedVersion !== VERSION)) return;
+  const old = a.v9 !== 1, name = a.settings?.preset;
+  const clean = a.cleanExit && a.failedVersion !== VERSION;
+  const failed = !clean && (hb?.run === 1 || a.failedVersion === VERSION);
+  if (old || clean) {
+    a.tries = 0; a.restarts = 0; a.safeMode = null;
+    if (old) log('兼容版本 v12 及更早存档，恢复模型与 Adam。');
   }
-  else if (hb && hb.run === 1 || a.failedVersion === VERSION) {
-    const previous = a.settings && a.settings.memMode || 'auto', name = a.settings && a.settings.preset, small = name !== 'medium' && name !== 'large';
-    let current = previous === 'auto' ? (name === 'large' ? 'fixed2' : name === 'medium' ? 'fixed4' : 'turbo') : previous; if (name==='large' && ['fast','fixed8','fixed16'].includes(current)) current='fixed2'; if(name==='medium' && current==='fast') current='fixed4';
-    const next = (small ? {turbo:'fast',fast:'fixed8',fixed16:'fixed8',fixed8:'fixed4',fixed4:'fixed2',fixed2:'fixed1',fixed1:'fixed1'} : {fast:'fixed4',fixed16:'fixed4',fixed8:'fixed4',fixed4:'fixed2',fixed2:'fixed1',fixed1:'fixed1'})[current] || 'fixed2';
-    a.why = (a.why ? a.why + ' | ' : '') + '因为上次异常中断，显存模式自动降为“' + ((PLANS[next] && PLANS[next].name) || next) + '”。如果其实是你自己刷新的，停止后把显存模式改回“自动”再点“从存档继续”';
-    a.safeMode = next; a.forceAutoGrad=true;
-    if (current === 'fixed1' && localStorage.getItem('gio_backend') !== 'webgl' && a.failedBackend !== 'webgl') { localStorage.setItem('gio_backend','webgl'); a.why = (a.why||'') + ' | 已改用 WebGL（从同一存档恢复）'; }
+  if (name === 'small') {
+    a.safeMode = null;
+    if (!old && failed && (hb?.ver === VERSION || a.failedVersion === VERSION)) {
+      const previous = recoveryMode;
+      recoveryMode = !previous ? 'fixed4' : previous === 'fixed4' ? 'fixed2' : 'fixed1';
+      a.safeMode = recoveryMode;
+      // A transient failure shouldn't pin future sessions to a slow route indefinitely.
+      try {
+        localStorage.removeItem('gio_v13_speed');
+        localStorage.setItem('gio_v13_recovery', JSON.stringify({ mode: recoveryMode, until: Date.now() + 3600000 }));
+        if (previous === 'fixed1') localStorage.setItem('gio_backend', 'webgl');
+      } catch (_) {}
+    }
+  } else if (!old && failed) {
+    const previous = a.safeMode || a.settings?.memMode;
+    const normal = name === 'large' ? 'fixed2' : name === 'medium' ? 'fixed4' : 'turbo';
+    const current = !previous || previous === 'auto' ? normal : previous;
+    a.safeMode = ({turbo:'fast', fast:normal === 'turbo' ? 'fixed8' : normal,
+      fixed16:normal === 'turbo' ? 'fixed8' : normal, fixed8:'fixed4', fixed4:'fixed2',
+      fixed2:'fixed1', fixed1:'fixed1'})[current] || normal;
+    if (current === 'fixed1') { try { localStorage.setItem('gio_backend','webgl'); } catch (_) {} }
   }
-  delete a.cleanExit; a.v9=1; if(a.safeMode) { a.settings = Object.assign({},a.settings,{memMode:a.safeMode,grad:'auto'}); } autoSet(a);
+  if (a.safeMode) a.why = (a.why ? a.why + ' | ' : '') + '自动恢复使用 ' + PLANS[a.safeMode].name;
+  a.forceAutoGrad = true; delete a.cleanExit; a.v9 = 1;
+  // Consume a handled failure once, including pages without cached input data.
+  if (!a.on) a.failedVersion = null;
+  autoSet(a);
 }
 async function main() {
+  for (const id of [...SETTING_IDS, 'imitAll']) {
+    $(id).addEventListener('input', () => editedSettings.add(id));
+  }
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e=>log('缓存读取失败：'+e.message));
-  $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.stopRequested = true; T.running = false; T.finishing = true; autoOff(); refreshButtons(); log('正在完成当前逻辑批，随后存档停止…'); };
+  $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.stopRequested = true; tuningAbort?.abort(); T.running = false; T.finishing = true; autoOff(); refreshButtons(); log('正在完成当前逻辑批，随后存档停止…'); };
   $('btnResume').onclick = () => onResume(false); $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => saveCkpt(false, false); $('btnClear').onclick = onClear;
-  if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { try { if (T.running || T.finishing) { const a = autoGet(); if (a && a.on) { a.cleanExit = Date.now(); autoSet(a); } } } catch (e) {} });
+  if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { try { if (!restarting && (T.running || T.finishing)) { const a = autoGet(); if (a && a.on) { a.cleanExit = Date.now(); autoSet(a); } } } catch (e) {} });
+  try {
+    const state = JSON.parse(localStorage.getItem('gio_v13_recovery'));
+    if (state?.until > Date.now() && ['fixed1','fixed2','fixed4'].includes(state.mode)) recoveryMode = state.mode;
+  } catch (_) {}
   prepareRecovery();
   const b = await initBackend();
   $('backendMode').value = b; $('backendMode').onchange = () => { autoOff(); localStorage.setItem('gio_backend',$('backendMode').value); localStorage.setItem('gio_load_cached','1'); location.reload(); };
@@ -591,7 +722,7 @@ async function main() {
   if (b === 'webgpu') {
     installBudget();
     const f16 = !!tf.backend().device.features?.has('shader-f16');
-    log('shader-f16：适配器 ' + (T.adapter?.shaderF16 ? '支持' : '未报告支持') + '，TF.js 设备 ' + (f16 ? '已启用' : '未启用') + '。v11 分块反传使用 FP32。');
+    log('shader-f16：适配器 ' + (T.adapter?.shaderF16 ? '支持' : '未报告支持') + '，TF.js 设备 ' + (f16 ? '已启用' : '未启用') + '。分块反传使用 FP32。');
   }
   const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
   log('后端：' + b + ' | 版本 ' + VERSION); envInfo(); drawChart(); await probeCkpt(); refreshButtons(); checkLastRun();
