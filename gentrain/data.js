@@ -3,15 +3,16 @@
 'use strict';
 const GIO = root.GIO || require('./sim.js');
 const GE = root.GEngine || require('./engine.js');
-const { P, NT, NC, NA } = GIO, SMW = GE.SMW, mulberry32 = GE.mulberry32;
+const { P, NT, NC, NCF, NA } = GIO, SMW = GE.SMW, mulberry32 = GE.mulberry32;
+if (GE.NCF !== NCF) throw Error('sim.js 和 engine.js 的规则特征通道数不一致');
 const DR = [-1, 1, 0, 0], DC = [0, 0, -1, 1];
 function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
 function splitByGame(recs, valFrac) { const tr = [], va = []; for (const r of recs) (hashStr(r.id) % 1000 < valFrac * 1000 ? va : tr).push(r); return { train: tr, val: va }; }
 const BUCKETS = [20, 23, 26];
 function bucketOf(v) { for (const b of BUCKETS) if (v <= b) return b; return P; }
 
-// 一批数据：x 是紧凑的 [B, hh, ww, 19]；sm 每个样本 26 个 u32：[标签, w, vT, 地图格数, 可走格位图×22]
-function newBatch(cap) { const buf = new ArrayBuffer(cap * SMW * 4); return { cap, B: 0, hh: P, ww: P, denom: 1, x: new Float32Array(cap * NT * NC), sm: new Uint32Array(buf), smf: new Float32Array(buf) }; }
+// 一批数据：x 是紧凑的 [B, hh, ww, nc]（旧模型 nc = 19，规则特征模型 42）；sm 每个样本 26 个 u32：[标签, w, vT, 地图格数, 可走格位图×22]
+function newBatch(cap, nc) { nc = nc || NC; const buf = new ArrayBuffer(cap * SMW * 4); return { cap, nc, B: 0, hh: P, ww: P, denom: 1, x: new Float32Array(cap * NT * nc), sm: new Uint32Array(buf), smf: new Float32Array(buf) }; }
 function writeMovable(g, p, sm, base, ww) {        // 己方且兵力 > 1 的格子（= 能出兵的格子）
   const W = g.W, own = g.owner, arm = g.army;
   for (let i = 0; i < g.n; i++) if (own[i] === p && arm[i] > 1) { const r = (i / W) | 0, idx = r * ww + (i - r * W); sm[base + (idx >> 5)] |= 1 << (idx & 31); }
@@ -22,18 +23,21 @@ function writeMovable(g, p, sm, base, ww) {        // 己方且兵力 > 1 的格
 class Sampler {
   constructor(recs, o) { o = o || {}; this.recs = recs; this.p = o.pSample == null ? 0.3 : o.pSample; this.poolSize = o.poolSize || 64;
     this.imitateAll = !!o.imitateAll; this.rng = mulberry32(o.seed == null ? 1 : o.seed); this.epochGames = 0;
+    this.feat = !!o.feat; this.nc = this.feat ? NCF : NC;      // feat：规则特征（42 通道）
     const crop = o.crop !== false, G = {};
     for (const R of recs) { const hb = crop ? bucketOf(R.h) : P, wb = crop ? bucketOf(R.w) : P, k = hb + 'x' + wb; (G[k] = G[k] || { crop: [hb, wb], recs: [], pool: [] }).recs.push(R); }
     this.groups = Object.values(G); this.cum = []; let c = 0; for (const g of this.groups) { c += g.recs.length; this.cum.push(c); } }
   _pickGroup() { const u = this.rng() * this.cum[this.cum.length - 1]; for (let i = 0; i < this.cum.length; i++) if (u < this.cum[i]) return this.groups[i]; return this.groups[this.groups.length - 1]; }
   _newCursor(grp) {
-    const R = grp.recs[(this.rng() * grp.recs.length) | 0], rp = new GIO.Replay(R); this.epochGames++;
+    const R = grp.recs[(this.rng() * grp.recs.length) | 0], rp = new GIO.Replay(R, this.feat); this.epochGames++;
     const skip = (this.rng() * (R.nmoves / 2.5)) | 0; for (let i = 0; i < skip && rp.step(null); i++) {}    // 随机起点，打散阶段
     return rp;
   }
   // out：复用的批缓冲（默认每个采样器一个；writeBuffer 会立即拷贝，所以可以马上复用）
   nextBatch(B, out) {
-    if (!out) { if (!this._out || this._out.cap < B) this._out = newBatch(B); out = this._out; }
+    const NC = this.nc, feat = this.feat;
+    if (!out) { if (!this._out || this._out.cap < B) this._out = newBatch(B, NC); out = this._out; }
+    if (out.nc !== NC) throw Error('批缓冲通道数不对');
     const grp = this._pickGroup(), pool = grp.pool, ps = Math.min(this.poolSize, Math.max(4, grp.recs.length));
     const hh = grp.crop[0], ww = grp.crop[1], hw = hh * ww, x = out.x, sm = out.sm, smf = out.smf;
     x.fill(0, 0, B * hw * NC); sm.fill(0, 0, B * SMW);
@@ -42,11 +46,12 @@ class Sampler {
       const ci = (this.rng() * ps) | 0; if (!pool[ci] || pool[ci].done) pool[ci] = this._newCursor(grp);
       const rp = pool[ci]; let got = false, guard = 0;
       while (!got && !rp.done && guard++ < 400) {
-        rp.step((p, s, e, f, t, mem) => {
+        rp.step((p, s, e, f, t, mem, hist) => {
           if (k >= B || self.rng() >= self.p) return; const g = rp.g, W = g.W, lab = GIO.encodeAction(W, s, e, f); if (lab < 0) return;
           const r = (s / W) | 0, c = s - r * W, dir = (lab >> 1) & 3, rr = r + DR[dir], cc = c + DC[dir];
           if (rr < 0 || rr >= g.H || cc < 0 || cc >= W) return;           // 目标格出了地图（等价于旧版合法掩码检查）
-          GIO.buildObs(g, p, mem, x.subarray(k * hw * NC, (k + 1) * hw * NC), true, ww);
+          const xs = x.subarray(k * hw * NC, (k + 1) * hw * NC);
+          if (feat) GIO.buildObsF(g, p, mem, hist, xs, true, ww); else GIO.buildObs(g, p, mem, xs, true, ww);
           const o = k * SMW; writeMovable(g, p, sm, o + 4, ww);
           const win = (p === rp.R.winner), w = (win || self.imitateAll) ? 1 : 0;
           sm[o] = (r * ww + c) * 8 + (lab & 7); smf[o + 1] = w; smf[o + 2] = win ? 1 : -1; smf[o + 3] = g.H * W;
@@ -58,9 +63,10 @@ class Sampler {
   }
 }
 // 固定验证集：2048 个样本、固定种子，每次按需重新生成（不占内存）。参数和 v10–v14 一样。
-function makeValSet(valRecs, nBatches, bs, seed) {
+// feat：规则特征模型用同一套局面（随机数用法不变），只是输入多了通道，所以 top-1 可以和旧模型直接比
+function makeValSet(valRecs, nBatches, bs, seed, feat) {
   return { length: nBatches, *[Symbol.iterator]() {
-    const s = new Sampler(valRecs, { pSample: 0.15, seed: seed || 777, poolSize: 32, crop: false }), out = newBatch(bs);
+    const s = new Sampler(valRecs, { pSample: 0.15, seed: seed || 777, poolSize: 32, crop: false, feat }), out = newBatch(bs, s.nc);
     for (let i = 0; i < nBatches; i++) yield s.nextBatch(bs, out);
   } };
 }
@@ -74,8 +80,9 @@ function chooseFromLogits(row, rng, temp) {      // row: 已加掩码的 logits�
 }
 async function playVsRandom(eng, recs, nGames, o) {
   o = o || {}; const rng = mulberry32(o.seed || 5), maxTick = o.maxTick || 1000, temp = o.temp == null ? 1 : o.temp, games = [];
-  for (let i = 0; i < nGames; i++) { const R = recs[(rng() * recs.length) | 0]; const g = new GIO.Game(R); games.push({ g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], side: i % 2 }); }
-  const maskU8 = new Uint8Array(NA), res = { win: 0, lose: 0, timeoutAhead: 0, timeoutBehind: 0, ticks: 0, n: nGames }, cap = eng.Bcap, batch = newBatch(cap), row = new Float32Array(NA);
+  const feat = !!(eng.cfg && eng.cfg.feat), NC = feat ? NCF : GIO.NC, upd = feat ? GIO.updateMemF : GIO.updateMem;
+  for (let i = 0; i < nGames; i++) { const R = recs[(rng() * recs.length) | 0]; const g = new GIO.Game(R); games.push({ g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], side: i % 2 }); }
+  const maskU8 = new Uint8Array(NA), res = { win: 0, lose: 0, timeoutAhead: 0, timeoutBehind: 0, ticks: 0, n: nGames }, cap = eng.Bcap, batch = newBatch(cap, NC), row = new Float32Array(NA);
   for (let tick = 0; tick < maxTick; tick++) {
     const act = games.filter(s => !s.g.over()); if (!act.length) break;
     let mh = 0, mw = 0; for (const s of act) { mh = Math.max(mh, s.g.H); mw = Math.max(mw, s.g.W); }
@@ -83,8 +90,9 @@ async function playVsRandom(eng, recs, nGames, o) {
     for (let s0 = 0; s0 < act.length; s0 += cap) {
       const part = act.slice(s0, s0 + cap), B = part.length;
       batch.x.fill(0, 0, B * hw * NC); batch.sm.fill(0, 0, B * SMW);
-      part.forEach((s, k) => { GIO.updateMem(s.g, 0, s.mem[0]); GIO.updateMem(s.g, 1, s.mem[1]);
-        GIO.buildObs(s.g, s.side, s.mem[s.side], batch.x.subarray(k * hw * NC, (k + 1) * hw * NC), true, ww); batch.smf[k * SMW + 3] = s.g.H * s.g.W; });
+      part.forEach((s, k) => { upd(s.g, 0, s.mem[0]); upd(s.g, 1, s.mem[1]); const xs = batch.x.subarray(k * hw * NC, (k + 1) * hw * NC);
+        if (feat) GIO.buildObsF(s.g, s.side, s.mem[s.side], s.hist, xs, true, ww); else GIO.buildObs(s.g, s.side, s.mem[s.side], xs, true, ww);
+        batch.smf[k * SMW + 3] = s.g.H * s.g.W; });
       batch.B = B; batch.hh = hh; batch.ww = ww;
       const out = await eng.predict(batch);
       part.forEach((s, k) => {
@@ -98,7 +106,7 @@ async function playVsRandom(eng, recs, nGames, o) {
       const a = [-1, -1], me = s.side, ot = 1 - me; a[me] = moves[k];
       const cnt = GIO.buildMask(s.g, ot, s.mem[ot], maskU8, true);
       if (cnt > 0) { let r = (rng() * cnt) | 0; for (let j = 0; j < NA; j++) if (maskU8[j] && r-- === 0) { a[ot] = j; break; } }
-      GIO.playTick(s.g, a); res.ticks++;
+      GIO.playTick(s.g, a, s.hist); res.ticks++;
     });
   }
   for (const s of games) { const g = s.g, me = s.side;
@@ -107,27 +115,29 @@ async function playVsRandom(eng, recs, nGames, o) {
   res.ticks = Math.round(res.ticks / nGames); return res;
 }
 
-// ---------------- 权重文件（和 v14 同一种格式：gio-imitation-v1，arch v2-mask）----------------
-const ARCH = 'v2-mask';
+// ---------------- 权重文件（和 v14 同一种格式：gio-imitation-v1；旧结构 arch v2-mask，规则特征模型 arch v3-feat、输入 42 通道）----------------
+const ARCH = 'v2-mask', ARCH_F = 'v3-feat';
+const archOf = (cfg) => cfg && cfg.feat ? ARCH_F : ARCH;
 function f32ToB64(f) { const u8 = new Uint8Array(f.buffer, f.byteOffset, f.byteLength);
   if (typeof Buffer !== 'undefined') return Buffer.from(u8).toString('base64');
   let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
 function b64ToF32(b) { let u8; if (typeof Buffer !== 'undefined') u8 = new Uint8Array(Buffer.from(b, 'base64')); else { const s = atob(b); u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); }
   return new Float32Array(u8.buffer, u8.byteOffset, u8.byteLength / 4); }
-function cleanCfg(cfg) { const c = { name: cfg.name, C: cfg.C, N: cfg.N }; if (cfg.gp && cfg.gp.length) c.gp = cfg.gp.slice(); return c; }
+function cleanCfg(cfg) { const c = { name: cfg.name, C: cfg.C, N: cfg.N }; if (cfg.gp && cfg.gp.length) c.gp = cfg.gp.slice(); if (cfg.feat) c.feat = 1; return c; }
 function snapToJson(snap, cfg, meta) {
-  return JSON.stringify({ format: 'gio-imitation-v1', cfg: Object.assign(cleanCfg(cfg), { arch: ARCH }), meta: meta || {}, input: { P, NC }, weights: snap.w.map(w => ({ shape: w.shape, data: f32ToB64(w.data) })) });
+  return JSON.stringify({ format: 'gio-imitation-v1', cfg: Object.assign(cleanCfg(cfg), { arch: archOf(cfg) }), meta: meta || {}, input: { P, NC: GE.inC(cfg) }, weights: snap.w.map(w => ({ shape: w.shape, data: f32ToB64(w.data) })) });
 }
 // 解析权重文件 → { cfg, meta, weights: [Float32Array...] }，并检查形状
 function parseWeights(json) {
   const o = typeof json === 'string' ? JSON.parse(json) : json;
   if (!o || o.format !== 'gio-imitation-v1') throw Error('不是本工具导出的权重文件');
+  if (o.cfg && o.cfg.arch === ARCH_F) o.cfg.feat = 1;
   const cfg = cleanCfg(o.cfg), lay = GE.layout(cfg);
   if (o.weights.length !== lay.tensors.length) throw Error('权重个数不匹配：文件 ' + o.weights.length + ' vs 模型 ' + lay.tensors.length);
   const weights = o.weights.map((w, i) => { if (JSON.stringify(w.shape) !== JSON.stringify(lay.tensors[i].shape)) throw Error('第 ' + i + ' 个权重形状不匹配'); return b64ToF32(w.data); });
   return { cfg, meta: o.meta || {}, arch: o.cfg && o.cfg.arch, weights };
 }
 
-const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH };
+const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
 if (typeof module !== 'undefined' && module.exports) module.exports = GD; else root.GD = GD;
 })(typeof self !== 'undefined' ? self : this);

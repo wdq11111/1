@@ -1,6 +1,7 @@
 /* engine.js — 手写 WebGPU 训练引擎（v15 起取代 TF.js）
  *
- * 模型和 v14 完全相同（权重文件 gio-imitation-v1 / arch v2-mask 通用），另加可选的全局池化（cfg.gp）。
+ * 旧结构模型和 v14 完全相同（权重文件 gio-imitation-v1 / arch v2-mask 通用），另加可选的全局池化（cfg.gp）。
+ * v16 起 cfg.feat = 1 的模型输入 42 个通道（19 个旧通道 + 23 个规则特征，见 sim.js 的 buildObsF），其余结构不变。
  * 做法：所有缓冲在建模型时一次分配好，之后每一步只上传这一批数据、录一条命令（约 50 次派发）、提交。
  * 不再有 TF.js 的逐算子开销和按形状增长的缓冲池，所以也不需要显存护栏、测速选档、降档恢复。
  *
@@ -10,12 +11,16 @@
  */
 (function (root) {
 'use strict';
-const P = 26, NC = 19, SMW = 26, INV = 0xffffffff, NCH = 64;
+const P = 26, NC = 19, NCF = 42, SMW = 26, INV = 0xffffffff, NCH = 64;
 const PRESETS = {
   tiny: { C: 24, N: 2 }, mid: { C: 32, N: 3 }, small: { C: 48, N: 4 }, medium: { C: 64, N: 6 }, large: { C: 96, N: 8 },
   // 全局池化（KataGo 式）：在这些残差块后把全图均值+最大值经全连接加回每个格子，让每个格子都能看到整张地图
-  midg: { C: 32, N: 3, gp: [1, 2] }, deep: { C: 32, N: 6, gp: [2, 5] }, deep48: { C: 48, N: 6, gp: [2, 5] }
+  midg: { C: 32, N: 3, gp: [1, 2] }, deep: { C: 32, N: 6, gp: [2, 5] }, deep48: { C: 48, N: 6, gp: [2, 5] },
+  // v16：规则特征（上一步走子、涨兵节奏、记忆、路程等）+ 全局池化
+  f32: { C: 32, N: 6, gp: [2, 5], feat: 1 }, f48: { C: 48, N: 8, gp: [3, 7], feat: 1 },
+  f64: { C: 64, N: 8, gp: [3, 7], feat: 1 }, f96: { C: 96, N: 10, gp: [3, 6, 9], feat: 1 }
 };
+const inC = (cfg) => cfg && cfg.feat ? NCF : NC;       // 输入通道数
 
 // ---------- 参数布局（顺序与 v14 的 TF.js model.getWeights() 完全一致，旧存档可直接载入）----------
 function layout(cfg) {
@@ -24,7 +29,7 @@ function layout(cfg) {
   const add = (shape) => { const size = shape.reduce((a, b) => a * b, 1), t = { shape, off, size }; tensors.push(t); off += size; return t; };
   const conv = (cin, cout, k, scale) => ({ cin, cout, k, scale, w: add([k, k, cin, cout]), b: add([cout]) });
   const dense = (i, o, init) => ({ i, o, init, w: add([i, o]), b: add([o]) });
-  const net = { C, N, stem: conv(NC, C, 3, 2), blocks: [] };
+  const net = { C, N, stem: conv(inC(cfg), C, 3, 2), blocks: [] };
   for (let b = 0; b < N; b++) {
     const blk = { c1: conv(C, C, 3, 2), c2: conv(C, C, 3, 0.2) };
     if (gp.indexOf(b) >= 0) blk.gp = dense(2 * C, C, 'zeros');
@@ -48,7 +53,7 @@ function initWeights(cfg, seed) {
 function memEstimate(cfg, B) {
   const C = cfg.C, N = cfg.N, ng = (cfg.gp || []).length, M = B * P * P, n = paramCount(cfg);
   const acts = (2 + 2 * N + ng + 2) * M * C, k = 9 * C + 1;
-  return 4 * (acts + M * (NC + 1 + 9) + 2 * M * 8 + NCH * k * C + 4 * n + B * (SMW + 8 * C + 200));
+  return 4 * (acts + M * (inC(cfg) + 1 + 9) + 2 * M * 8 + NCH * Math.max(k, 9 * inC(cfg) + 1) * C + 4 * n + B * (SMW + 8 * C + 200));
 }
 
 // ---------- WGSL ----------
@@ -175,11 +180,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 const GRID = `@compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {`;
-const K_PREP = HDR + declare([DU, ['XC', 'r'], ['MK', 'rw'], ['NB', 'rw', 'u32']]) + `
+const prepKernel = (nc) => HDR + declare([DU, ['XC', 'r'], ['MK', 'rw'], ['NB', 'rw', 'u32']]) + `
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p = gid.x; if (p >= D.M) { return; }
-  MK[p] = XC[p * ${NC}u];
+  MK[p] = XC[p * ${nc}u];
   let b = p / D.hw; let l = p - b * D.hw; let r = l / D.ww; let c = l - r * D.ww;
   for (var t = 0u; t < 9u; t = t + 1u) {
     let rr = i32(r) + i32(t / 3u) - 1; let cc = i32(c) + i32(t % 3u) - 1;
@@ -383,7 +388,7 @@ async function createDevice() {
 class Engine {
   static async create(device, cfg, Bcap) { const e = new Engine(device, cfg, Bcap); await e._build(); return e; }
   constructor(device, cfg, Bcap) {
-    this.dev = device; this.cfg = Object.assign({}, cfg); this.Bcap = Bcap; this.lay = layout(cfg); this.n = this.lay.n;
+    this.dev = device; this.cfg = Object.assign({}, cfg); this.Bcap = Bcap; this.lay = layout(cfg); this.n = this.lay.n; this.nc = inC(cfg);
     this.bytes = 0; this.buffers = []; this.t = 0; this.pipes = new Map(); this._si = 0; this._pending = null; this.dead = false;
   }
   _buf(bytes, usage) {
@@ -416,7 +421,7 @@ class Engine {
     this.W = this._buf(this.n * S); this.G = this._buf(this.n * S); this.M1 = this._buf(this.n * S); this.M2 = this._buf(this.n * S);
     this.bD = this._uni(48); this.bA = this._uni(32);
     const act = () => this._buf(M * C * S);
-    this.XC = this._buf(M * NC * S); this.SM = this._buf(B * SMW * S); this.MK = this._buf(M * S); this.NB = this._buf(M * 9 * S);
+    this.XC = this._buf(M * this.nc * S); this.SM = this._buf(B * SMW * S); this.MK = this._buf(M * S); this.NB = this._buf(M * 9 * S);
     this.h0 = act();
     for (const blk of net.blocks) { blk.a = act(); blk.hn = act(); if (blk.gp) { blk.hg = act(); blk.pg = this._buf(B * 2 * C * S); blk.am = this._buf(B * C * S); blk.gb = this._buf(B * C * S); } }
     this.PH = act(); this.LG = this._buf(M * 8 * S); this.DL = this._buf(M * 8 * S); this.gX = act(); this.gY = act();
@@ -449,7 +454,7 @@ class Engine {
       await op(list, wredKernel(K, c.cout), [this.bD, c.u, this.PT, this.G], () => [ceil((K + 1) * c.cout, 64)]);
     };
     // 正向
-    await op(F, K_PREP, [this.bD, this.XC, this.MK, this.NB], d => [ceil(d.M, 64)]);
+    await op(F, prepKernel(this.nc), [this.bD, this.XC, this.MK, this.NB], d => [ceil(d.M, 64)]);
     await conv(F, net.stem, this.XC, this.h0, { relu: true });
     let h = this.h0;
     for (const blk of net.blocks) {
@@ -531,12 +536,13 @@ class Engine {
   _dims(batch, eoff) {
     const B = batch.B, hh = batch.hh, ww = batch.ww, hw = hh * ww, M = B * hw;
     if (B > this.Bcap) throw Error('这一批 ' + B + ' 超过引擎容量 ' + this.Bcap);
+    if (batch.nc && batch.nc !== this.nc) throw Error('输入通道数不匹配：数据 ' + batch.nc + '，模型 ' + this.nc);
     const mc = Math.max(16, Math.ceil(M / NCH / 16) * 16), nch = Math.ceil(M / mc);
     const d = { B, hh, ww, hw, M, nch, mc }, buf = new ArrayBuffer(48), u = new Uint32Array(buf), f = new Float32Array(buf);
     u.set([B, hh, ww, hw, M, nch, mc, eoff || 0]); f[8] = batch.denom || 1; f[9] = 1 / B;
     const q = this.dev.queue;
     q.writeBuffer(this.bD, 0, buf);
-    q.writeBuffer(this.XC, 0, batch.x, 0, M * NC);
+    q.writeBuffer(this.XC, 0, batch.x, 0, M * this.nc);
     q.writeBuffer(this.SM, 0, batch.sm, 0, B * SMW);
     return d;
   }
@@ -595,6 +601,6 @@ class Engine {
   destroy() { this.dead = true; for (const b of this.buffers) { try { b.destroy(); } catch (e) {} } this.buffers = []; this.bytes = 0; }
 }
 
-const GEngine = { P, NC, SMW, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
+const GEngine = { P, NC, NCF, inC, SMW, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
 if (typeof module !== 'undefined' && module.exports) module.exports = GEngine; else root.GEngine = GEngine;
 })(typeof self !== 'undefined' ? self : this);

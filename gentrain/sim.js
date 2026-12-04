@@ -2,7 +2,7 @@
  * 规则移植自官方 generals.io-replay-utils；与 gio_sim.py 在样本级对照过。 */
 (function (root) {
 'use strict';
-const P = 26, NT = P * P, NC = 19, NA = NT * 8;   // 地图补到 26x26；19 个输入通道；动作 = 格子*8 + 方向*2 + 是否半兵
+const P = 26, NT = P * P, NC = 19, NCF = 42, NA = NT * 8;   // 地图补到 26x26；旧模型 19 个输入通道，规则特征模型 42 个；动作 = 格子*8 + 方向*2 + 是否半兵
 const EMPTY = -1, MOUNTAIN = -2;
 const DR = [-1, 1, 0, 0], DC = [0, 0, -1, 1];       // 方向 0上 1下 2左 3右
 
@@ -76,17 +76,32 @@ function computeVis(g, p, vis) {      // 己方格及其 8 邻格可见
       for (let dc = -1; dc <= 1; dc++) { const cc = c + dc; if (cc >= 0 && cc < W) vis[rr * W + cc] = 1; } }
   }
 }
-function newMem(n) { return { mount: new Uint8Array(n), city: new Uint8Array(n) }; }
+// 记忆：见过的山/城市（旧模型只用这两项）；规则特征模型另外记住敌方地块、兵力和敌方王城（最后一次看到时的样子）
+function newMem(n) { return { mount: new Uint8Array(n), city: new Uint8Array(n), eOwn: new Uint8Array(n), eArmy: new Int32Array(n), eGen: -1 }; }
 function updateMem(g, p, mem) {
   computeVis(g, p, _vis);
   for (let i = 0; i < g.n; i++) if (_vis[i]) { if (g.mount[i]) mem.mount[i] = 1; if (g.cityMask[i]) mem.city[i] = 1; }
 }
+// 规则特征模型每个 tick 都要整张更新：看得见的格子记下现在的主人和兵力
+function updateMemF(g, p, mem) {
+  computeVis(g, p, _vis);
+  const own = g.owner, arm = g.army;
+  for (let i = 0; i < g.n; i++) if (_vis[i]) {
+    if (g.mount[i]) mem.mount[i] = 1; if (g.cityMask[i]) mem.city[i] = 1;
+    const o = own[i]; if (o >= 0 && o !== p) { mem.eOwn[i] = 1; mem.eArmy[i] = arm[i]; } else { mem.eOwn[i] = 0; mem.eArmy[i] = 0; }
+  }
+  for (let k = 0; k < g.generals.length; k++) if (k !== p) { const gi = g.generals[k]; if (gi >= 0 && _vis[gi]) mem.eGen = gi; }
+}
+// 走子历史（每人最近 16 步成功的走子，环形）
+const HN = 16;
+function newHist() { return { s: new Int32Array(HN), e: new Int32Array(HN), t: new Int32Array(HN), n: 0 }; }
+function pushHist(h, s, e, t) { const k = h.n % HN; h.s[k] = s; h.e[k] = e; h.t[k] = t; h.n++; }
 
 const L6 = 1 / 6;
 // 构造玩家 p 视角的输入 [26,26,19]（NHWC，写入 out，out 需长度 NT*NC）。返回 [我方总兵, 我方地块, 敌方总兵, 敌方地块, tick]
 const _sc = [0, 0, 0, 0, 0];
-function buildObs(g, p, mem, out, alreadyZero = false, stride = P) {   // stride：输出每行的格数（紧凑裁剪布局时 = 裁剪宽度）
-  const W = g.W, n = g.n; if (!alreadyZero) out.fill(0);
+function buildObs(g, p, mem, out, alreadyZero = false, stride = P, nc = NC) {   // stride：输出每行的格数（紧凑裁剪布局时 = 裁剪宽度）；nc：每格通道数
+  const W = g.W, n = g.n, NC = nc; if (!alreadyZero) out.fill(0);
   computeVis(g, p, _vis);
   let myA = 0, myT = 0, opA = 0, opT = 0;
   for (let i = 0; i < n; i++) {
@@ -105,6 +120,59 @@ function buildObs(g, p, mem, out, alreadyZero = false, stride = P) {   // stride
   const s0 = Math.log1p(myA) / 10, s1 = Math.log1p(opA) / 10, s2 = myT / 200, s3 = opT / 200, s4 = Math.min(g.turn / 1000, 3);
   for (let r = 0; r < g.H; r++) for (let c = 0; c < W; c++) { const b = (r * stride + c) * NC; out[b+14] = s0; out[b+15] = s1; out[b+16] = s2; out[b+17] = s3; out[b+18] = s4; }
   _sc[0] = myA; _sc[1] = myT; _sc[2] = opA; _sc[3] = opT; _sc[4] = g.turn; return _sc;
+}
+
+// ---------- 规则特征（v16）：在旧的 19 个通道后面再加 23 个 ----------
+// 19 己方能出兵的格子（兵 > 1，规则：只能从兵多于 1 的格子出兵）
+// 20/21/22 己方 / 可见敌方 / 可见中立 兵力 √兵/10（线性一点，方便比较“打不打得下”：兵要严格多于对方才能占领）
+// 23 一轮内的位置 (tick % 50)/50（每 50 tick 全图 +1）  24 tick 奇偶（王城/城市每 2 tick +1）  25 开局进度 min(tick,100)/100
+// 26/27 我上一步的起点/终点  28/29 我上上步的起点/终点  30 我最近 16 tick 走到过的格子（越近越亮）  31 距我上一步过了几 tick（标量）
+// 32/33 对手最近一步（2 tick 内）看得见的起点/终点  34 对手最近 16 tick 走到过、现在看得见的格子
+// 35 记住的敌方王城  36 记住的敌方地块（现在看不见的）  37 记住的敌方兵力 log1p/6
+// 38 离我方王城的路程（近 = 1，按已知地形走，山和看不清的障碍不能过）  39 离敌方王城的路程（知道位置时）
+// 40 己方城市数/8（标量）  41 是否知道敌方王城（标量）
+const _dist = new Int16Array(NT), _dist2 = new Int16Array(NT), _q = new Int16Array(NT);
+function bfs(g, mem, src, dist) {     // 已知地形上的步数距离；障碍 = 山或没确认是城市的障碍格
+  const W = g.W, H = g.H, n = g.n, ob = g.obst, mc = mem.city; dist.fill(-1, 0, n); if (src < 0) return;
+  let qh = 0, qt = 0; dist[src] = 0; _q[qt++] = src;
+  while (qh < qt) {
+    const i = _q[qh++], r = (i / W) | 0, c = i - r * W, d = dist[i] + 1;
+    if (r > 0) { const j = i - W; if (dist[j] < 0 && !(ob[j] && !mc[j])) { dist[j] = d; _q[qt++] = j; } }
+    if (r < H - 1) { const j = i + W; if (dist[j] < 0 && !(ob[j] && !mc[j])) { dist[j] = d; _q[qt++] = j; } }
+    if (c > 0) { const j = i - 1; if (dist[j] < 0 && !(ob[j] && !mc[j])) { dist[j] = d; _q[qt++] = j; } }
+    if (c < W - 1) { const j = i + 1; if (dist[j] < 0 && !(ob[j] && !mc[j])) { dist[j] = d; _q[qt++] = j; } }
+  }
+}
+function buildObsF(g, p, mem, hists, out, alreadyZero = false, stride = P) {
+  const sc = buildObs(g, p, mem, out, alreadyZero, stride, NCF);     // 前 19 个通道和旧模型完全一样（也算好了视野 _vis）
+  const W = g.W, H = g.H, own = g.owner, arm = g.army, T = g.turn, K = NCF, eOwn = mem.eOwn, eArmy = mem.eArmy;
+  const at = (i) => { const r = (i / W) | 0; return (r * stride + (i - r * W)) * K; };
+  const hm = hists[p], cm = Math.min(hm.n, HN), he = hists[1 - p], ce = Math.min(he.n, HN), eg = mem.eGen;
+  let myCities = 0; for (const c of g.cities) if (own[c] === p) myCities++;
+  bfs(g, mem, g.generals[p], _dist); if (eg >= 0) bfs(g, mem, eg, _dist2);
+  const ph = (T % 50) / 50, par = T & 1, opn = Math.min(T, 100) / 100;
+  const s31 = cm > 0 ? Math.min(T - hm.t[(hm.n - 1) % HN], 32) / 32 : 1, s40 = myCities / 8, s41 = eg >= 0 ? 1 : 0;
+  for (let r = 0, i = 0; r < H; r++) {
+    for (let c = 0, b = r * stride * K; c < W; c++, i++, b += K) {
+      const o = own[i], a = arm[i], v = _vis[i];
+      if (o === p) { if (a > 1) out[b + 19] = 1; out[b + 20] = Math.min(Math.sqrt(a) * 0.1, 4); }
+      else if (o >= 0) { if (v) out[b + 21] = Math.min(Math.sqrt(a) * 0.1, 4); }
+      else if (v && o === EMPTY) out[b + 22] = Math.min(Math.sqrt(a) * 0.1, 4);
+      out[b + 23] = ph; out[b + 24] = par; out[b + 25] = opn; out[b + 31] = s31; out[b + 40] = s40; out[b + 41] = s41;
+      if (!v && eOwn[i]) { out[b + 36] = 1; out[b + 37] = Math.log1p(eArmy[i]) * L6; }
+      const d = _dist[i]; if (d >= 0) out[b + 38] = Math.max(0, 1 - d / 64);
+      if (eg >= 0) { const d2 = _dist2[i]; if (d2 >= 0) out[b + 39] = Math.max(0, 1 - d2 / 64); }
+    }
+  }
+  // 我方走子历史
+  if (cm > 0) { const k = (hm.n - 1) % HN; out[at(hm.s[k]) + 26] = 1; out[at(hm.e[k]) + 27] = 1; }
+  if (cm > 1) { const k = (hm.n - 2) % HN; out[at(hm.s[k]) + 28] = 1; out[at(hm.e[k]) + 29] = 1; }
+  for (let j = 0; j < cm; j++) { const k = (hm.n - 1 - j) % HN, a = T - hm.t[k]; if (a > 16) break; const b = at(hm.e[k]) + 30, v = (17 - a) / 16; if (v > out[b]) out[b] = v; }
+  // 对手走子历史（只用现在看得见的格子）
+  if (ce > 0) { const k = (he.n - 1) % HN; if (T - he.t[k] <= 2) { if (_vis[he.s[k]]) out[at(he.s[k]) + 32] = 1; if (_vis[he.e[k]]) out[at(he.e[k]) + 33] = 1; } }
+  for (let j = 0; j < ce; j++) { const k = (he.n - 1 - j) % HN, a = T - he.t[k]; if (a > 16) break; const e = he.e[k]; if (!_vis[e]) continue; const b = at(e) + 34, v = (17 - a) / 16; if (v > out[b]) out[b] = v; }
+  if (eg >= 0) out[at(eg) + 35] = 1;       // 记住的敌方王城
+  return sc;
 }
 // 动作编码 / 解码
 function encodeAction(W, s, e, f) {
@@ -131,14 +199,16 @@ function buildMask(g, p, mem, out, strict, additive = false) {
 
 // 回放游标：按 tick 推进，onMove 在该 tick 所有走子执行之前对每个“有效”走子回调
 class Replay {
-  constructor(R) { this.R = R; this.g = new Game(R); this.mi = 0; this.ai = 0;
+  constructor(R, feat) { this.R = R; this.g = new Game(R); this.mi = 0; this.ai = 0; this.feat = !!feat; this.hist = feat ? [newHist(), newHist()] : null;
     // Memory is monotonic. Only newly occupied cells reveal new neighbours.
     this.rebuildMemory = true; this.changedOwners = [];
     this.last = R.nmoves ? R.mv[(R.nmoves - 1) * 5 + 4] : 0; this.mem = [newMem(this.g.n), newMem(this.g.n)]; this.done = false; }
   step(onMove) {
     const g = this.g, R = this.R, mv = R.mv;
     if (g.alive <= 1 || g.turn > this.last + 1) { this.done = true; return false; }
-    if (this.rebuildMemory) {
+    if (this.feat) {                      // 规则特征模型：每个 tick 整张更新记忆（含敌方地块/王城）
+      updateMemF(g, 0, this.mem[0]); updateMemF(g, 1, this.mem[1]);
+    } else if (this.rebuildMemory) {
       updateMem(g, 0, this.mem[0]); updateMem(g, 1, this.mem[1]);
       this.rebuildMemory = false;
     } else {
@@ -159,10 +229,11 @@ class Replay {
     const b0 = this.mi; while (this.mi < R.nmoves && mv[this.mi * 5 + 4] <= g.turn) this.mi++;
     const b1 = this.mi;
     if (onMove) for (let k = b0; k < b1; k++) { const p = mv[5*k], s = mv[5*k+1];
-      if (g.owner[s] !== p || g.army[s] <= 1) continue; onMove(p, s, mv[5*k+2], mv[5*k+3], mv[5*k+4], this.mem[p]); }
+      if (g.owner[s] !== p || g.army[s] <= 1) continue; onMove(p, s, mv[5*k+2], mv[5*k+3], mv[5*k+4], this.mem[p], this.hist); }
     for (let k = b0; k < b1; k++) {
       const dest = mv[5*k+2], old = g.owner[dest], alive = g.alive;
-      g.move(mv[5*k], mv[5*k+1], dest, mv[5*k+3]);
+      const ok = g.move(mv[5*k], mv[5*k+1], dest, mv[5*k+3]);
+      if (ok && this.feat) pushHist(this.hist[mv[5*k]], mv[5*k+1], dest, g.turn);
       if (old !== g.owner[dest]) this.changedOwners.push(dest);
       if (alive !== g.alive) this.rebuildMemory = true;
     }
@@ -174,12 +245,12 @@ class Replay {
 function finalState(R) { const rp = new Replay(R); while (rp.step(null)); return rp.g; }
 
 // 实时对局一个 tick：两个玩家的动作（action index 或 -1 表示不动）按 turn 奇偶轮换优先级
-function playTick(g, acts) {
+function playTick(g, acts, hists) {     // hists：可选，记录成功的走子（规则特征模型要用）
   const order = (g.turn % 2 === 0) ? [0, 1] : [1, 0];
-  for (const p of order) { const a = acts[p]; if (a >= 0) { const d = decodeAction(g.W, a); g.move(p, d.s, d.e, d.f); } }
+  for (const p of order) { const a = acts[p]; if (a >= 0) { const d = decodeAction(g.W, a); if (g.move(p, d.s, d.e, d.f) && hists) pushHist(hists[p], d.s, d.e, g.turn); } }
   g.tick();
 }
 
-const GIO = { P, NT, NC, NA, EMPTY, MOUNTAIN, prepare, Game, Replay, newMem, updateMem, buildObs, buildMask, encodeAction, decodeAction, finalState, playTick, computeVis };
+const GIO = { P, NT, NC, NCF, NA, EMPTY, MOUNTAIN, prepare, Game, Replay, newMem, updateMem, updateMemF, newHist, pushHist, buildObs, buildObsF, buildMask, encodeAction, decodeAction, finalState, playTick, computeVis };
 if (typeof module !== 'undefined' && module.exports) module.exports = GIO; else root.GIO = GIO;
 })(typeof self !== 'undefined' ? self : this);
