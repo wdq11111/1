@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>将军训练台 · generals.io 模仿学习（iPad）</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#14171f;--mut:#667085;--line:#e3e6ec;--acc:#2f6df6;--acc2:#e8eefe;--ok:#12a150;--bad:#d92d20;--warn:#b54708;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c25;--ink:#eef0f5;--mut:#98a2b3;--line:#2a2f3a;--acc:#6b9bff;--acc2:#1d2740;--ok:#3ccf7e;--bad:#ff6b5f;--warn:#f5a54a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;padding:max(14px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) 40px max(14px,env(safe-area-inset-left))}
+.wrap{max-width:900px;margin:0 auto}h1{font-size:22px;margin:6px 0 2px}.sub{color:var(--mut);font-size:14px;margin-bottom:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:12px 0}.card h2{font-size:16px;margin:0 0 10px;display:flex;gap:8px;align-items:center}
+.n{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--acc);color:#fff;font-size:13px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:8px 0}label{font-size:14px;color:var(--mut)}
+select,input[type=number]{font:inherit;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);min-height:44px}input[type=number]{width:110px}
+button{font:inherit;font-weight:600;padding:11px 16px;min-height:44px;border-radius:12px;border:0;background:var(--acc);color:#fff;cursor:pointer}button.sec{background:var(--acc2);color:var(--acc)}button.stop{background:var(--bad)}button:disabled{opacity:.45;cursor:default}
+.file{display:inline-block;padding:11px 16px;border-radius:12px;background:var(--acc2);color:var(--acc);font-weight:600;min-height:44px;cursor:pointer}.file input{display:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.stat{background:var(--bg);border-radius:12px;padding:10px 12px}.stat b{display:block;font-size:20px;font-variant-numeric:tabular-nums}.stat span{font-size:12px;color:var(--mut)}
+canvas{width:100%;height:190px;border-radius:12px;background:var(--bg);display:block}.mut{color:var(--mut);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+#log{width:100%;height:170px;font:12px/1.45 ui-monospace,Menlo,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:10px;resize:vertical}
+.tag{display:inline-block;padding:2px 8px;border-radius:99px;background:var(--acc2);color:var(--acc);font-size:12px;font-weight:600}
+details summary{cursor:pointer;color:var(--mut);font-size:14px}
+</style>
+</head>
+<body><div class="wrap">
+<h1>将军训练台</h1>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span></div>
+
+<div class="card"><h2><span class="n">1</span>载入对局数据</h2>
+ <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
+  <label>最多载入 <input id="maxGames" type="number" value="5000" min="50" step="500"> 局</label></div>
+ <div id="dataInfo" class="mut">还没载入。数据文件在聊天里的 games_top5000.jsonl.gz，先保存到“文件”App，再在这里选择。</div>
+</div>
+
+<div class="card"><h2><span class="n">2</span>训练设置</h2>
+ <div class="row"><label>模型 <select id="preset"><option value="tiny">tiny（先测流程）</option><option value="small" selected>small</option><option value="medium">medium</option><option value="large">large</option></select></label>
+  <label>批大小 <input id="bs" type="number" value="64" min="8" step="8"></label>
+  <label>学习率 <input id="lr" type="number" value="0.001" step="0.0005" min="0.00005"></label>
+  <label>总步数 <input id="total" type="number" value="30000" step="1000" min="100"></label>
+  <label>验证间隔 <input id="valEvery" type="number" value="500" step="100" min="20"></label></div>
+ <div class="row"><label>采样率 <input id="psample" type="number" value="0.3" step="0.05" min="0.05" max="1"></label>
+  <label><input id="imitAll" type="checkbox"> 连败者的走法也模仿（默认只学胜者）</label></div>
+ <div class="row"><button id="btnBench" class="sec" disabled>① 测速</button><button id="btnTrain" disabled>② 开始训练</button><button id="btnStop" class="stop" disabled>停止</button><button id="btnResume" class="sec" disabled>从存档继续</button></div>
+ <div class="mut">先点“测速”看每秒能处理多少样本，再决定模型大小和总步数。训练时请保持 Safari 在前台、屏幕常亮，页面切到后台会暂停。</div>
+</div>
+
+<div class="card"><h2><span class="n">3</span>训练进度</h2>
+ <div class="grid">
+  <div class="stat"><b id="sStep">0</b><span>步数</span></div><div class="stat"><b id="sSps">–</b><span>样本/秒</span></div>
+  <div class="stat"><b id="sLoss">–</b><span>训练策略损失</span></div><div class="stat"><b id="sTop1">–</b><span>验证 top-1</span></div>
+  <div class="stat"><b id="sTop5">–</b><span>验证 top-5</span></div><div class="stat"><b id="sVal">–</b><span>价值判断准确率</span></div>
+  <div class="stat"><b id="sEpoch">0.00</b><span>遍历数据轮数</span></div><div class="stat"><b id="sMem">–</b><span>显存/内存 MB</span></div></div>
+ <div style="margin-top:10px"><canvas id="chart" width="860" height="380"></canvas></div>
+ <div class="mut" id="chartLegend">蓝线：训练损失（平滑） · 绿点：验证 top-1 · 橙点：验证 top-5</div>
+</div>
+
+<div class="card"><h2><span class="n">4</span>对局测试</h2>
+ <div class="row"><label>局数 <input id="pgames" type="number" value="8" min="2" step="2"></label><label>最长tick <input id="ptick" type="number" value="1000" min="50" step="100"></label><label>温度 <input id="ptemp" type="number" value="0.7" step="0.1" min="0"></label><button id="btnPlay" class="sec" disabled>模型 vs 随机走法</button></div>
+ <div id="playOut" class="mut">用数据里的真实地图，模型和“随机合法走法”对打，最多 1000 tick。用来确认模型确实学到了东西（只看验证准确率不够）。</div>
+</div>
+
+<div class="card"><h2><span class="n">5</span>模型文件</h2>
+ <div class="row"><button id="btnExport" class="sec" disabled>导出权重(.json)</button><label class="file">导入权重<input id="impFile" type="file" accept=".json,application/json"></label><button id="btnSave" class="sec" disabled>存到本机浏览器</button><button id="btnClear" class="sec">清除本机存档</button></div>
+ <div id="ckInfo" class="mut">本机存档：检测中…</div>
+ <div class="mut">导出的 .json 就是训练成果（把它发回聊天里，我可以接着做评估/转换）。本机存档只存在这个浏览器里，清缓存会丢，重要的结果请导出。</div>
+</div>
+
+<div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
+ <details style="margin-top:8px"><summary>环境信息</summary><div id="env" class="mut" style="margin-top:6px"></div></details></div>
+</div>
+<script src="tf.min.js"></script>
+<script src="tf-backend-webgpu.min.js"></script>
+<script src="sim.js"></script>
+<script src="gm.js"></script>
+<script src="app.js"></script>
+</body></html>
