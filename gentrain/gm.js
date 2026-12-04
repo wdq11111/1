@@ -106,15 +106,19 @@ function filterGrad3(x, dy) {
   const [B, H, W, Ci] = x.shape, Co = dy.shape[3], per = H * W * 9 * Ci, chunk = Math.max(1, Math.min(B, Math.floor(IM2COL_MAX / per)));
   let acc = null;
   for (let b0 = 0; b0 < B; b0 += chunk) {
-    const nb = Math.min(chunk, B - b0), xs = nb === B ? x : tf.slice(x, [b0, 0, 0, 0], [nb, H, W, Ci]), ds = nb === B ? dy : tf.slice(dy, [b0, 0, 0, 0], [nb, H, W, Co]);
+    const prev = acc;
+    acc = tf.tidy(() => {
+      const nb = Math.min(chunk, B - b0), xs = nb === B ? x : tf.slice(x, [b0, 0, 0, 0], [nb, H, W, Ci]), ds = nb === B ? dy : tf.slice(dy, [b0, 0, 0, 0], [nb, H, W, Co]);
     const xp = tf.pad(xs, [[0, 0], [1, 1], [1, 1], [0, 0]]), taps = [];
     for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) taps.push(tf.slice(xp, [0, i, j, 0], [nb, H, W, Ci]));
     let S = 1; for (let s = Math.min(32, nb); s > 1; s--) if (nb % s === 0 && (nb / s) * H * W >= 2048) { S = s; break; }   // 把长度 nb*H*W 的求和切成 S 段并行
     const K = (nb / S) * H * W, cols = tf.reshape(tf.concat(taps, 3), [S, K, 9 * Ci]), d = tf.reshape(ds, [S, K, Co]);
     let g = tf.matMul(cols, d, true, false); g = S > 1 ? tf.sum(g, 0) : tf.reshape(g, [9 * Ci, Co]);
-    acc = acc ? tf.add(acc, g) : g;
+      return acc ? tf.add(acc, g) : g;
+    });
+    if (prev) prev.dispose();
   }
-  return tf.reshape(acc, [3, 3, Ci, Co]);
+  const result = tf.reshape(acc, [3, 3, Ci, Co]); acc.dispose(); return result;
 }
 const convOps = {};
 function convOp(relu, needDx, grad) {        // 3x3 same 卷积 + 偏置 (+relu) 再乘掩码，自定义梯度
@@ -123,7 +127,7 @@ function convOp(relu, needDx, grad) {        // 3x3 same 卷积 + 偏置 (+relu)
   return convOps[key] = tf.customGrad((x, w, b, m, save) => {
     const y = tf.mul(tf.fused.conv2d({ x, filter: w, strides: 1, pad: 'same', bias: b, activation: relu ? 'relu' : 'linear' }), m);
     save([x, w, y, m]);
-    return { value: y, gradFunc: (dy, saved) => {
+    return { value: y, gradFunc: (dy, saved) => tf.tidy(() => {
       const [x, w, y, m] = saved, g = tf.mul(dy, relu ? tf.sign(y) : m);    // relu 输出 ≥0，sign(y) 就是 relu 的导数（地图外 y=0 → 0）
       // For stride-one SAME, dX is an ordinary convolution with a flipped,
       // channel-transposed filter. This uses the packed forward kernel on WebGPU.
@@ -133,7 +137,7 @@ function convOp(relu, needDx, grad) {        // 3x3 same 卷积 + 偏置 (+relu)
         dx = tf.conv2d(g, tf.transpose(tf.reverse(w, [0, 1]), [0, 1, 3, 2]), 1, 'same');
       } else dx = tf.conv2dTranspose(g, w, x.shape, 1, 'same');
       return [dx, (grad === 'tiled' ? tiledFilter(tf, x, g) : filterGrad3(x, g)), tf.sum(g, [0, 1, 2]), tf.zerosLike(m)];
-    } };
+    }) };
   });
 }
 // 前向。x: [B,26,26,NC]；crop: [h,w]（只算左上角这块，地图都在左上角）；grad: 'custom' | 'builtin'
@@ -168,7 +172,7 @@ class FlatAdam {
     this.vars.forEach((v, i) => v.assign(tf.add(v, tf.reshape(parts[i], v.shape))));
     return gnorm;
   }
-  async exportState() { const [m, v] = await Promise.all([this.m.data(), this.v.data()]); return { m: new Float32Array(m), v: new Float32Array(v), t: this.t }; }
+  async exportState() { const m = await this.m.data(), v = await this.v.data(); return { m: new Float32Array(m), v: new Float32Array(v), t: this.t }; }
   importState(s) {
     if (!s || !s.m || s.m.length !== this.n || s.v.length !== this.n) throw new Error('Adam 状态大小不匹配');
     tf.tidy(() => { this.m.assign(tf.tensor(s.m, [this.n])); this.v.assign(tf.tensor(s.v, [this.n])); }); this.t = s.t | 0;
@@ -199,28 +203,82 @@ function makeTrainer(model, o) {
     denom.dispose();
     const gnorm = tf.tidy(() => opt.apply(acc, lr, clip)); acc.forEach(x => x.dispose()); return { pol, val, gnorm };
   };
-  return { name: grad, opt, micro, dispose: () => opt.dispose(), step: (t, lr, clip) => (micro && t.x.shape[0] > micro) ? stepMicro(t, lr, clip) : tf.tidy(() => {
+  async function stepBounded(raw, lr, clip, hooks) {
+    hooks = hooks || {};
+    const barrier = hooks.barrier || (async () => {});
+    const B = raw.B, chunk = Math.min(B, micro || B);
+    let denom = 0; for (const w of raw.wPol) denom += w; denom = Math.max(1, denom);
+    let acc = null, pol = null, val = null, result = null;
+    try {
+      for (let start = 0; start < B; start += chunk) {
+        const end = Math.min(B, start + chunk), bn = end - start;
+        if (hooks.before) hooks.before(start, end, B);
+        const r = tf.tidy(() => {
+          const tk = toTensors({ B: bn, crop: raw.crop,
+            x: raw.x.subarray(start * NT * NC, end * NT * NC),
+            maskAdd: raw.maskAdd.subarray(start * NA, end * NA),
+            labels: raw.labels.subarray(start, end), wPol: raw.wPol.subarray(start, end), vT: raw.vT.subarray(start, end) });
+          let pk, vk;
+          const g = tf.variableGrads(() => {
+            const out = forward(model, tk.x, tk.crop, grad);
+            const lp = tf.logSoftmax(tf.add(out[0], tk.m));
+            const nll = tf.neg(tf.sum(tf.mul(tf.oneHot(tk.y, NA), lp), 1));
+            pk = tf.keep(tf.div(tf.sum(tf.mul(nll, tk.w)), denom));
+            vk = tf.keep(tf.div(tf.sum(tf.square(tf.sub(tf.squeeze(out[1], [1]), tk.v))), B));
+            return tf.add(pk, tf.mul(0.5, vk));
+          }, vars).grads;
+          const gs = vars.map(v => g[v.name]);
+          if (!acc) return { gs, pol: pk, val: vk };
+          const merged = { gs: gs.map((x, i) => tf.add(x, acc[i])), pol: tf.add(pol, pk), val: tf.add(val, vk) };
+          pk.dispose(); vk.dispose(); return merged;
+        });
+        if (acc) tf.dispose(acc); if (pol) { pol.dispose(); val.dispose(); }
+        acc = r.gs; pol = r.pol; val = r.val;
+        // No overlapping GPU work between microbatches. The host fence also
+        // samples peak memory and may evict only completed, free buffers.
+        await barrier('micro', end, B);
+      }
+      if (hooks.before) hooks.before(B, B, B);
+      const gnorm = tf.tidy(() => opt.apply(acc, lr, clip));
+      result = { pol, val, gnorm }; pol = val = null;
+      tf.dispose(acc); acc = null;
+      await barrier('update', B, B);
+      const done = result; result = null; return done;
+    } finally {
+      if (acc) tf.dispose(acc); if (pol) pol.dispose(); if (val) val.dispose(); if (result) tf.dispose(result);
+    }
+  }
+  return { name: grad, opt, micro, stepBounded, dispose: () => opt.dispose(), step: (t, lr, clip) => (micro && t.x.shape[0] > micro) ? stepMicro(t, lr, clip) : tf.tidy(() => {
     let parts; const r = tf.variableGrads(() => { parts = lossFrom(forward(model, t.x, t.crop, grad), t); tf.keep(parts.pol); tf.keep(parts.val); return parts.total; }, vars);
     const gnorm = opt.apply(vars.map(v => r.grads[v.name]), lr, clip);
     return { pol: parts.pol, val: parts.val, gnorm };
   }) };
 }
-async function evaluate(model, valBatches) {
+async function evaluate(model, valBatches, barrier, cancel) {
   let n = 0, nPol = 0, top1 = 0, top5 = 0, pol = 0, vAcc = 0, vMse = 0;
   for (const t of valBatches) {
-    const r = tf.tidy(() => { const L = lossFrom(forward(model, t.tensors.x, t.tensors.crop, 'builtin'), t.tensors); return { pol: L.pol, val: L.val, top: tf.topk(L.logits, 5).indices, v: tf.squeeze(L.v, [1]) }; });
-    const top = await r.top.data(), v = await r.v.data(), pl = (await r.pol.data())[0], vm = (await r.val.data())[0]; r.top.dispose(); r.v.dispose(); r.pol.dispose(); r.val.dispose();
-    const B = t.raw.B; let np = 0;
-    for (let i = 0; i < B; i++) {
-      if (t.raw.wPol[i] > 0) { np++; const lab = t.raw.labels[i]; if (top[i * 5] === lab) top1++; for (let j = 0; j < 5; j++) if (top[i * 5 + j] === lab) { top5++; break; } }
-      if ((v[i] > 0) === (t.raw.vT[i] > 0)) vAcc++; }
-    nPol += np; n += B; pol += pl * np; vMse += vm * B;
+    if (cancel && cancel()) return null;
+    const ts = t.tensors || toTensors(t.raw); let r;
+    try {
+      r = tf.tidy(() => { const L = lossFrom(forward(model, ts.x, ts.crop, 'builtin'), ts); return { pol: L.pol, val: L.val, top: tf.topk(L.logits, 5).indices, v: tf.squeeze(L.v, [1]) }; });
+      const top = await r.top.data(), v = await r.v.data(), pl = (await r.pol.data())[0], vm = (await r.val.data())[0];
+      const B = t.raw.B; let np = 0;
+      for (let i = 0; i < B; i++) {
+        if (t.raw.wPol[i] > 0) { np++; const lab = t.raw.labels[i]; if (top[i * 5] === lab) top1++; for (let j = 0; j < 5; j++) if (top[i * 5 + j] === lab) { top5++; break; } }
+        if ((v[i] > 0) === (t.raw.vT[i] > 0)) vAcc++;
+      }
+      nPol += np; n += B; pol += pl * np; vMse += vm * B;
+    } finally { if (r) tf.dispose(r); if (!t.tensors) tf.dispose(ts); }
+    if (barrier) await barrier('validation', n, null);
   }
   return { top1: top1 / Math.max(1, nPol), top5: top5 / Math.max(1, nPol), pol: pol / Math.max(1, nPol), vAcc: vAcc / n, vMse: vMse / n, n };
 }
-function makeValSet(valRecs, nBatches, bs, seed) {
-  const s = new Sampler(valRecs, { pSample: 0.15, seed: seed || 777, poolSize: 32 }), out = [];
-  for (let i = 0; i < nBatches; i++) { const raw = s.nextBatch(bs); out.push({ raw, tensors: toTensors(raw) }); } return out;
+function makeValSet(valRecs, nBatches, bs, seed, lazy) {
+  function* generate() {
+    const sampler = new Sampler(valRecs, { pSample: 0.15, seed: seed || 777, poolSize: 32, crop: !lazy });
+    for (let i = 0; i < nBatches; i++) { const raw = sampler.nextBatch(bs); yield lazy ? { raw } : { raw, tensors: toTensors(raw) }; }
+  }
+  return lazy ? { length: nBatches, [Symbol.iterator]: generate } : Array.from(generate());
 }
 
 // ---------------- 对局（模型 vs 随机 / 模型 vs 模型 的基础）----------------
@@ -243,8 +301,13 @@ async function playVsRandom(model, recs, nGames, o) {
       GIO.buildObs(s.g, s.side, s.mem[s.side], x.subarray(k * NT * NC, (k + 1) * NT * NC));
       GIO.buildMask(s.g, s.side, s.mem[s.side], maskU8, true); for (let j = 0; j < NA; j++) mAdd[k * NA + j] = maskU8[j] ? 0 : -1e9; });
     let mh = 0, mw = 0; for (const s of act) { mh = Math.max(mh, s.g.H); mw = Math.max(mw, s.g.W); }
-    const lg = tf.tidy(() => { const out = predictLogits(model, tf.tensor4d(x, [B, P, P, NC]), [mh, mw]); return tf.add(out[0], tf.tensor2d(mAdd, [B, NA])); });
-    const L = await lg.data(); lg.dispose();
+    const L = new Float32Array(B * NA), limit = Math.max(1, o.batchSize || B);
+    for (let start = 0; start < B; start += limit) {
+      const end = Math.min(B, start + limit), bn = end - start;
+      const lg = tf.tidy(() => { const out = predictLogits(model, tf.tensor4d(x.subarray(start * NT * NC, end * NT * NC), [bn, P, P, NC]), [mh, mw]); return tf.add(out[0], tf.tensor2d(mAdd.subarray(start * NA, end * NA), [bn, NA])); });
+      try { L.set(await lg.data(), start * NA); } finally { lg.dispose(); }
+      if (o.barrier) await o.barrier('play', end, B);
+    }
     act.forEach((s, k) => {
       const a = [-1, -1], me = s.side, ot = 1 - me; a[me] = chooseFromLogits(L.subarray(k * NA, (k + 1) * NA), rng, temp);
       const cnt = GIO.buildMask(s.g, ot, s.mem[ot], maskU8, true);
@@ -266,7 +329,7 @@ function b64ToF32(b) { let u8; if (typeof Buffer !== 'undefined') u8 = new Uint8
   return new Float32Array(u8.buffer, u8.byteOffset, u8.byteLength / 4); }
 // 快照：把权重和 Adam 状态读到普通内存（Float32Array）。GPU 出问题后可以靠它在新设备上原样恢复。
 async function snapshot(model, trainer) {
-  const ws = model.getWeights(), datas = await Promise.all(ws.map(w => w.data()));
+  const ws = model.getWeights(), datas = []; for (const w of ws) datas.push(await w.data());
   const snap = { w: ws.map((w, i) => ({ shape: w.shape.slice(), data: new Float32Array(datas[i]) })), adam: null };
   if (trainer && trainer.opt && trainer.opt.exportState) snap.adam = await trainer.opt.exportState();
   return snap;
