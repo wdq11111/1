@@ -3,12 +3,14 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, valSet: null };
-const T = { model: null, cfg: null, opt: null, step: 0, samples: 0, total: 30000, running: false, hist: [], ema: null, valHist: [], busy: false, spsEma: 0 };
+const T = { model: null, cfg: null, trainer: null, step: 0, samples: 0, total: 30000, running: false, hist: [], ema: null, valHist: [], busy: false, spsEma: 0 };
 let wakeLock = null;
 
 function log(s) { const el = $('log'); const t = new Date().toLocaleTimeString('zh-CN', { hour12: false }); el.value += '[' + t + '] ' + s + '\n'; el.scrollTop = el.scrollHeight; }
 const fmt = (x, d) => (x == null || !isFinite(x)) ? '–' : x.toFixed(d == null ? 3 : d);
 const sleep0 = () => new Promise(r => setTimeout(r, 0));
+const _mc = new MessageChannel(), _mq = []; _mc.port1.onmessage = () => { const f = _mq.shift(); if (f) f(); };
+const yieldNow = () => new Promise(r => { _mq.push(r); _mc.port2.postMessage(0); });   // 让出主线程，但不像 setTimeout 那样被限流到 4ms
 function setBusy(b) { T.busy = b; refreshButtons(); }
 function refreshButtons() {
   const hasData = D.train.length > 0, run = T.running, busy = T.busy;
@@ -66,10 +68,12 @@ async function onDataFile(ev) {
 
 // ---------- 模型 ----------
 function newModel(cfg) {
-  if (T.model) { T.model.dispose(); T.model = null; } if (T.opt) { try { T.opt.dispose(); } catch (e) {} }
-  T.cfg = cfg; T.model = GM.buildModel(cfg); T.opt = tf.train.adam(1e-3); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null;
+  if (T.model) { T.model.dispose(); T.model = null; } if (T.trainer) { try { T.trainer.dispose(); } catch (e) {} T.trainer = null; }
+  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH }); T.model = GM.buildModel(cfg); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null;
   log('新建模型 C=' + cfg.C + ' N=' + cfg.N + '，参数 ' + (GM.paramCount(T.model) / 1e3).toFixed(0) + 'k');
 }
+function gradKind() { return $('grad').value; }
+function ensureTrainer() { if (!T.trainer || T.trainer.name !== gradKind()) { if (T.trainer) T.trainer.dispose(); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); log('卷积梯度实现：' + $('grad').selectedOptions[0].textContent + '（Adam 动量已重置）'); } }
 function currentCfg() { const k = $('preset').value; return Object.assign({ name: k }, GM.PRESETS[k]); }
 function ensureValSet() {
   if (D.valSet) return D.valSet; if (!D.val.length) { log('没有验证局，验证指标不可用'); return null; }
@@ -106,12 +110,12 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && T.r
 async function trainLoop() {
   if (T.running) return; T.running = true; refreshButtons(); await startWake();
   const bs = parseInt($('bs').value) || 64, base = parseFloat($('lr').value) || 1e-3; T.total = parseInt($('total').value) || 30000; const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
-  const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff) });
-  const valSet = ensureValSet(); log('开始训练：批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + (T.step ? '（从第 ' + T.step + ' 步继续，Adam 动量已重置）' : ''));
+  ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff), crop: true });
+  const valSet = ensureValSet(); log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.step ? '（从第 ' + T.step + ' 步继续，Adam 动量已重置）' : ''));
   let tPrev = performance.now(), sPrev = T.step, lastCk = T.step;
   try {
     while (T.running && T.step < T.total) {
-      const t = GM.toTensors(S.nextBatch(bs)), r = GM.trainStep(T.model, T.opt, t, lrAt(T.step, base, T.total), 1.0);
+      const t = GM.toTensors(S.nextBatch(bs)), r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0);
       T.step++; T.samples += bs; Object.values(t).forEach(x => x.dispose());
       if (T.step % 10 === 0) {
         const p = (await r.pol.data())[0], g = (await r.gnorm.data())[0]; Object.values(r).forEach(x => x.dispose());
@@ -122,27 +126,127 @@ async function trainLoop() {
         if (T.step % valEvery === 0 && valSet) { const ev = await GM.evaluate(T.model, valSet); T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
           log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 训练损失 ' + fmt(T.ema)); refreshStats(); drawChart(); }
         if (T.step - lastCk >= 1000) { lastCk = T.step; await saveCkpt(true); }
-        await sleep0();
-      } else { Object.values(r).forEach(x => x.dispose()); await sleep0(); }
+        await yieldNow();
+      } else { Object.values(r).forEach(x => x.dispose()); await yieldNow(); }
     }
   } catch (e) { log('✖ 训练出错：' + (e && e.message || e)); console.error(e); }
   T.running = false; stopWake(); drawChart(); refreshStats(); await saveCkpt(true); log(T.step >= T.total ? '训练完成' : '已停止（第 ' + T.step + ' 步）'); refreshButtons();
 }
 function onTrain() { if (!T.model || T.cfg.name !== $('preset').value || T.fresh !== false || T.step >= (parseInt($('total').value) || 30000)) { newModel(currentCfg()); } T.fresh = false; trainLoop(); }
 
+// Include pending updates in timing. A loss read alone can finish before Adam.
+async function finishUpdates(model) {
+  if (tf.getBackend() === 'webgpu') {
+    const backend = tf.backend();
+    if (backend.commandEncoder) {
+      backend.endComputePassEncoder();
+      backend.submitQueue();
+    }
+    await backend.device.queue.onSubmittedWorkDone();
+  } else await model.trainableWeights.at(-1).val.data();
+}
+
+async function verifyGradient(model, batch, kind) {
+  const t = GM.toTensors(batch), vars = model.trainableWeights.map(w => w.val);
+  const grad = mode => tf.tidy(() => tf.variableGrads(
+    () => GM.lossFrom(GM.forward(model, t.x, t.crop, mode), t).total, vars).grads);
+  const refs = [], gpu = tf.getBackend() === 'webgpu' ? tf.backend().device : null;
+  let worst = 0;
+  if (gpu) gpu.pushErrorScope('validation');
+  try {
+    const a = grad('builtin'); refs.push(a);
+    const b = grad(kind); refs.push(b);
+    for (const v of vars) {
+      const [left, right] = await Promise.all([a[v.name].data(), b[v.name].data()]);
+      let err = 0, mag = 0;
+      for (let i = 0; i < left.length; i++) {
+        err = Math.max(err, Math.abs(left[i] - right[i]));
+        mag = Math.max(mag, Math.abs(left[i]));
+      }
+      if (!(err <= 1e-5 + 1e-3 * mag)) throw Error(v.name + ' 梯度误差 ' + err);
+      worst = Math.max(worst, err);
+    }
+  } finally {
+    tf.dispose(refs); tf.dispose(t);
+    if (gpu) { const e = await gpu.popErrorScope(); if (e) throw Error(e.message); }
+  }
+  return worst;
+}
+
 async function onBench() {
   setBusy(true);
+  let m, init;
   try {
-    const bs = parseInt($('bs').value) || 64, cfg = currentCfg(); log('测速：' + cfg.name + '，批大小 ' + bs + '（含 3 步热身，WebGPU 首次要编译着色器，会慢一点）');
-    const m = GM.buildModel(cfg), opt = tf.train.adam(1e-3), S = new GM.Sampler(D.train, { seed: 1, poolSize: 32 });
-    let t0 = performance.now(); for (let i = 0; i < 5; i++) S.nextBatch(bs); const tSamp = (performance.now() - t0) / 5;
-    const step = async () => { const t = GM.toTensors(S.nextBatch(bs)), r = GM.trainStep(m, opt, t, 1e-3, 1); await r.pol.data(); Object.values(r).forEach(x => x.dispose()); Object.values(t).forEach(x => x.dispose()); };
-    for (let i = 0; i < 3; i++) await step(); t0 = performance.now(); const n = 12; for (let i = 0; i < n; i++) await step();
-    const per = (performance.now() - t0) / n, sps = bs / (per / 1000), epochH = D.trainMoves / sps / 3600;
-    log('测速结果：每步 ' + per.toFixed(0) + ' ms（其中采样 ' + tSamp.toFixed(0) + ' ms），约 ' + Math.round(sps) + ' 样本/秒，参数 ' + (GM.paramCount(m) / 1e3).toFixed(0) + 'k；遍历一遍训练数据约 ' + epochH.toFixed(1) + ' 小时；30000 步约 ' + (30000 * per / 3600000).toFixed(1) + ' 小时');
-    $('sSps').textContent = Math.round(sps); m.dispose(); opt.dispose(); refreshStats();
-  } catch (e) { log('✖ 测速失败：' + (e && e.message || e)); console.error(e); }
-  setBusy(false);
+    const bs = parseInt($('bs').value) || 64, cfg = currentCfg();
+    const candidates = ['builtin', 'custom', 'packed'];
+    const tiledOption = $('grad').querySelector('[value=tiled]');
+    tiledOption.disabled = true;
+    if ($('grad').value === 'tiled') $('grad').value = 'custom';
+    if (tf.getBackend() === 'webgpu') candidates.push('tiled');
+    if (tf.getBackend() === 'cpu') candidates.push('cpu');
+    m = GM.buildModel(cfg); init = m.getWeights().map(w => w.clone());
+    const sampler = () => new GM.Sampler(D.train, { seed: 7, poolSize: 32 });
+    const probe = sampler().nextBatch(Math.min(bs, 4));
+    const labels = { cpu: 'CPU 稀疏卷积', legacy: 'v1 原版', builtin: 'v2 自带梯度', custom: 'v2 im2col', packed: '正向卷积反传', tiled: 'WebGPU 分块反传' };
+    log('测速 ' + cfg.name + '，后端 ' + tf.getBackend() + '，批大小 ' + bs + '。各实现使用相同初始权重和采样序列。');
+    async function run(kind, B) {
+      m.setWeights(init);
+      const options = { grad: kind, legacy: kind === 'legacy' };
+      const step = (trainer, raw) => {
+        const t = GM.toTensors(raw);
+        try { tf.dispose(trainer.step(t, 1e-4, 1)); } finally { tf.dispose(t); }
+      };
+      const warm = sampler(), seen = new Set(), n = 8;
+      const warmTrainer = GM.makeTrainer(m, options);
+      try {
+        for (let i = 0; i < n; i++) {
+          const raw = warm.nextBatch(B), key = raw.crop.join('x');
+          if (!seen.has(key)) { step(warmTrainer, raw); await finishUpdates(m); seen.add(key); }
+        }
+      } finally { warmTrainer.dispose(); }
+      m.setWeights(init);
+      const actual = GM.makeTrainer(m, options);
+      try {
+        const stream = sampler();
+        await finishUpdates(m);
+        const start = performance.now();
+        for (let i = 0; i < n; i++) {
+          step(actual, stream.nextBatch(B));
+          if ((i + 1) % 4 === 0) { await finishUpdates(m); await yieldNow(); }
+        }
+        const per = (performance.now() - start) / n;
+        return { kind, B, per, sps: 1000 * B / per };
+      } finally { actual.dispose(); }
+    }
+    const show = r => log(labels[r.kind] + ' · 批 ' + r.B + ' · ' + r.per.toFixed(1) + ' ms/步 · ' + r.sps.toFixed(1) + ' 样本/秒');
+    const old = await run('legacy', bs); show(old);
+    const rows = [];
+    for (const kind of candidates) {
+      try {
+        if (kind === 'packed' || kind === 'tiled' || kind === 'cpu') {
+          m.setWeights(init);
+          const diff = await verifyGradient(m, probe, kind);
+          log(labels[kind] + ' 逐层梯度已核对，最大绝对差 ' + diff.toExponential(2));
+        }
+        const r = await run(kind, bs); rows.push(r); show(r);
+        if (kind === 'tiled') tiledOption.disabled = false;
+        if (kind === 'cpu') $('grad').querySelector('[value=cpu]').disabled = false;
+      } catch (e) { log(labels[kind] + ' 跳过：' + (e.message || e)); }
+      await yieldNow();
+    }
+    if (!rows.length) throw Error('没有可用的 v2 兼容实现');
+    const best = rows.reduce((a, b) => a.sps > b.sps ? a : b);
+    $('grad').value = best.kind; $('sSps').textContent = Math.round(best.sps);
+    const v2 = rows.filter(r => r.kind === 'custom' || r.kind === 'builtin');
+    log('测速结论：同批最快为 ' + labels[best.kind] + '，相对 v1 为 ' + (best.sps / old.sps).toFixed(2) + '×' +
+      (v2.length ? '，相对同采样器下最快的 v2 卷积实现为 ' + (best.sps / Math.max(...v2.map(r => r.sps))).toFixed(2) + '×' : '') + '。已选用。');
+    for (const k of [2, 4]) {
+      const B = bs * k, estMB = B * 26 * 26 * cfg.C * 4 * (10 + 4 * cfg.N) / 1048576 + 256;
+      if (estMB > 1400) { log('批 ' + B + ' 显存估算超限，跳过'); continue; }
+      try { show(await run(best.kind, B)); } catch (e) { log('批 ' + B + ' 跳过：' + (e.message || e)); }
+    }
+  } catch (e) { log('✖ 测速失败：' + (e.message || e)); }
+  finally { if (init) tf.dispose(init); if (m) m.dispose(); setBusy(false); }
 }
 
 // ---------- 对局测试 ----------
@@ -158,6 +262,7 @@ async function onPlay() {
 }
 
 // ---------- 存档 / 导出 ----------
+function archNote(cfg) { if (!cfg || cfg.arch !== GM.ARCH) log('提示：这是旧版（v1）权重。新版模型会把地图外的格子清零，旧权重能载入，但效果会和原来略有不同，建议用新版重新训练。'); }
 function idb() { return new Promise((res, rej) => { const q = indexedDB.open('gio-train', 1); q.onupgradeneeded = () => q.result.createObjectStore('kv'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
 async function idbGet(k) { const db = await idb(); return new Promise((res, rej) => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 async function idbPut(k, v) { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
@@ -176,7 +281,7 @@ async function probeCkpt() {
   refreshButtons();
 }
 async function onResume() {
-  try { const c = await idbGet('ckpt'); if (!c) return; newModel(c.cfg); GM.importWeights(T.model, c.json); T.step = c.step; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.fresh = false;
+  try { const c = await idbGet('ckpt'); if (!c) return; newModel(c.cfg); GM.importWeights(T.model, c.json); archNote(c.cfg); T.step = c.step; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.fresh = false;
     if (T.hist.length) T.ema = T.hist[T.hist.length - 1].l; $('preset').value = c.cfg.name in GM.PRESETS ? c.cfg.name : $('preset').value; log('已从存档恢复到第 ' + T.step + ' 步'); drawChart(); refreshStats(); refreshButtons(); trainLoop(); }
   catch (e) { log('✖ 恢复失败：' + (e.message || e)); }
 }
@@ -192,7 +297,7 @@ async function onExport() {
 }
 async function onImport(ev) {
   const f = ev.target.files[0]; if (!f) return;
-  try { const o = JSON.parse(await f.text()); if (o.format !== 'gio-imitation-v1') throw new Error('不是本工具导出的权重文件'); newModel(o.cfg); GM.importWeights(T.model, o); T.step = (o.meta && o.meta.step) || 0; T.fresh = false;
+  try { const o = JSON.parse(await f.text()); if (o.format !== 'gio-imitation-v1') throw new Error('不是本工具导出的权重文件'); newModel(o.cfg); GM.importWeights(T.model, o); archNote(o.cfg); T.step = (o.meta && o.meta.step) || 0; T.fresh = false;
     log('已导入权重：' + f.name + '（第 ' + T.step + ' 步，' + o.cfg.name + '）'); $('preset').value = o.cfg.name in GM.PRESETS ? o.cfg.name : $('preset').value; refreshStats(); }
   catch (e) { log('✖ 导入失败：' + (e.message || e)); }
   refreshButtons(); ev.target.value = '';
@@ -205,7 +310,12 @@ async function onClear() { const b = $('btnClear'); if (!clearArmed) { clearArme
 async function main() {
   $('dataFile').addEventListener('change', onDataFile); $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.running = false; };
   $('btnResume').onclick = onResume; $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => saveCkpt(false); $('btnClear').onclick = onClear;
-  const b = await initBackend(); const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
+  const b = await initBackend();
+  if (b === 'cpu') {
+    $('grad').querySelector('[value=cpu]').disabled = false;
+    $('grad').value = 'cpu';
+  }
+  const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
   log('后端：' + b); envInfo(); drawChart(); await probeCkpt(); refreshButtons();
   window.__gio = { D, T, log };      // 方便调试
 }
