@@ -5,6 +5,7 @@ const tf = root.tf || require('@tensorflow/tfjs');
 const GIO = root.GIO || require('./sim.js');
 const cpuConv = root.gioCPUConv || (typeof require === 'function' && require('./cpu-conv.js'));
 const tiledFilter = root.gioFilterGradient || (typeof require === 'function' && require('./webgpu-gradient.js'));
+const gpuSpeed = root.GIOWebGPUSpeed || (typeof require === 'function' && require('./webgpu-speed.js'));
 const { P, NT, NC, NA } = GIO;
 const PRESETS = { tiny: { C: 24, N: 2 }, small: { C: 48, N: 4 }, medium: { C: 64, N: 6 }, large: { C: 96, N: 8 } };
 
@@ -13,9 +14,11 @@ function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h
 function splitByGame(recs, valFrac) { const tr = [], va = []; for (const r of recs) (hashStr(r.id) % 1000 < valFrac * 1000 ? va : tr).push(r); return { train: tr, val: va }; }
 
 // ---------------- 模型 ----------------
-function buildModel(cfg) {
+function buildModel(cfg, seed) {
   const C = cfg.C, N = cfg.N, Ls = {};
-  const init = (s) => tf.initializers.varianceScaling({ scale: s, mode: 'fanIn', distribution: 'truncatedNormal' });
+  const seeded = seed != null;
+  const init = (s) => tf.initializers.varianceScaling({ scale: s, mode: 'fanIn', distribution: 'truncatedNormal', seed: seeded ? ++seed : undefined });
+  const dense = (units, activation) => tf.layers.dense({ units, activation, kernelInitializer: seeded ? tf.initializers.glorotNormal({ seed: ++seed }) : undefined });
   const mk = (f, k, act, s) => tf.layers.conv2d({ filters: f, kernelSize: k, padding: 'same', activation: act || 'linear', kernelInitializer: init(s || 2) });
   const inp = tf.input({ shape: [P, P, NC] });
   Ls.stem = mk(C, 3, 'relu'); let x = Ls.stem.apply(inp); Ls.blocks = [];
@@ -27,7 +30,7 @@ function buildModel(cfg) {
   Ls.ph = mk(C, 3, 'relu'); Ls.pol = mk(8, 1, 'linear', 0.5);
   const logits = tf.layers.flatten().apply(Ls.pol.apply(Ls.ph.apply(x)));  // [26*26*8]，顺序与动作编码一致
   const gap = tf.layers.globalAveragePooling2d({ dataFormat: 'channelsLast' }).apply(x), gmp = tf.layers.globalMaxPooling2d({ dataFormat: 'channelsLast' }).apply(x);
-  Ls.d1 = tf.layers.dense({ units: 64, activation: 'relu' }); Ls.d2 = tf.layers.dense({ units: 1, activation: 'tanh' });
+  Ls.d1 = dense(64, 'relu'); Ls.d2 = dense(1, 'tanh');
   const v = Ls.d2.apply(Ls.d1.apply(tf.layers.concatenate().apply([gap, gmp])));
   const model = tf.model({ inputs: inp, outputs: [logits, v] }); model.gio = Ls; return model;
 }
@@ -128,7 +131,14 @@ function convOp(relu, needDx, grad) {        // 3x3 same 卷积 + 偏置 (+relu)
     const y = tf.mul(tf.fused.conv2d({ x, filter: w, strides: 1, pad: 'same', bias: b, activation: relu ? 'relu' : 'linear' }), m);
     save([x, w, y, m]);
     return { value: y, gradFunc: (dy, saved) => tf.tidy(() => {
-      const [x, w, y, m] = saved, g = tf.mul(dy, relu ? tf.sign(y) : m);    // relu 输出 ≥0，sign(y) 就是 relu 的导数（地图外 y=0 → 0）
+      const [x, w, y, m] = saved;
+      if (grad === 'splitk') {
+        const g = relu ? gpuSpeed.reluGradient(tf, dy, y) : tf.mul(dy, m);
+        const dw = gpuSpeed.filterGradient(tf, x, g);
+        const dx = needDx ? gpuSpeed.inputGradient(tf, g, w, x.shape) : tf.zerosLike(x);
+        return [dx, dw, tf.sum(g, [0, 1, 2]), tf.zerosLike(m)];
+      }
+      const g = tf.mul(dy, relu ? tf.sign(y) : m);    // relu 输出 ≥0，sign(y) 就是 relu 的导数（地图外 y=0 → 0）
       // For stride-one SAME, dX is an ordinary convolution with a flipped,
       // channel-transposed filter. This uses the packed forward kernel on WebGPU.
       let dx;
@@ -183,7 +193,9 @@ class FlatAdam {
 function makeTrainer(model, o) {
   o = o || {}; const vars = model.trainableWeights.map(w => w.val);
   if (o.legacy) { const opt = tf.train.adam(1e-3); return { name: 'legacy', step: (t, lr, clip) => trainStep(model, opt, t, lr, clip), dispose: () => opt.dispose() }; }
-  const opt = new FlatAdam(vars), grad = o.grad || 'custom', micro = o.micro || 0;
+  const grad = o.grad || 'custom', micro = o.micro || 0;
+  if (grad === 'splitk' && !gpuSpeed.available(tf)) throw Error('WebGPU FP32 分块反传不可用');
+  const opt = new FlatAdam(vars);
   // 分小批：把一批拆成几份分别算梯度再相加（没有 BatchNorm，所以和整批一次算在数学上等价），显存峰值按份数降低
   const stepMicro = (t, lr, clip) => {
     const B = t.x.shape[0], n = Math.ceil(B / micro), denom = tf.tidy(() => tf.maximum(tf.sum(t.w), 1)); let acc = null, pol = null, val = null;
@@ -253,6 +265,12 @@ function makeTrainer(model, o) {
     const gnorm = opt.apply(vars.map(v => r.grads[v.name]), lr, clip);
     return { pol: parts.pol, val: parts.val, gnorm };
   }) };
+}
+// One WebGPU staging buffer/mapAsync for all training metrics.
+async function readStep(r, packed) {
+  if (!packed) return [(await r.pol.data())[0], (await r.val.data())[0], (await r.gnorm.data())[0]];
+  const merged = tf.tidy(() => tf.stack([r.pol, r.val, r.gnorm]));
+  try { return await merged.data(); } finally { merged.dispose(); }
 }
 async function evaluate(model, valBatches, barrier, cancel) {
   let n = 0, nPol = 0, top1 = 0, top5 = 0, pol = 0, vAcc = 0, vMse = 0;
@@ -328,8 +346,21 @@ function f32ToB64(f) { const u8 = new Uint8Array(f.buffer, f.byteOffset, f.byteL
 function b64ToF32(b) { let u8; if (typeof Buffer !== 'undefined') u8 = new Uint8Array(Buffer.from(b, 'base64')); else { const s = atob(b); u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); }
   return new Float32Array(u8.buffer, u8.byteOffset, u8.byteLength / 4); }
 // 快照：把权重和 Adam 状态读到普通内存（Float32Array）。GPU 出问题后可以靠它在新设备上原样恢复。
-async function snapshot(model, trainer) {
-  const ws = model.getWeights(), datas = []; for (const w of ws) datas.push(await w.data());
+async function snapshot(model, trainer, packed = false) {
+  const ws = model.getWeights(), opt = trainer && trainer.opt;
+  if (packed) {
+    const ts = opt ? [...ws, opt.m, opt.v] : ws;
+    const merged = tf.tidy(() => tf.concat(ts.map(t => tf.reshape(t, [-1])), 0));
+    try {
+      const data = await merged.data();
+      let offset = 0;
+      const take = (size) => { const values = data.slice(offset, offset + size); offset += size; return values; };
+      const w = ws.map(t => ({ shape: t.shape.slice(), data: take(t.size) }));
+      const adam = opt ? { m: take(opt.n), v: take(opt.n), t: opt.t } : null;
+      return { w, adam };
+    } finally { merged.dispose(); }
+  }
+  const datas = []; for (const w of ws) datas.push(await w.data());
   const snap = { w: ws.map((w, i) => ({ shape: w.shape.slice(), data: new Float32Array(datas[i]) })), adam: null };
   if (trainer && trainer.opt && trainer.opt.exportState) snap.adam = await trainer.opt.exportState();
   return snap;
@@ -355,6 +386,6 @@ function importWeights(model, json) {
   model.setWeights(ts); ts.forEach(t => t.dispose()); return o;
 }
 
-const GM = { PRESETS, ARCH, BUCKETS, bucketOf, forward, predictLogits, FlatAdam, makeTrainer, setIm2colMax, filterGrad3, lossFrom, lossParts, mulberry32, hashStr, splitByGame, buildModel, paramCount, Sampler, toTensors, trainStep, evaluate, makeValSet, playVsRandom, exportWeights, importWeights, snapshot, restoreSnapshot, snapToJson };
+const GM = { PRESETS, ARCH, BUCKETS, bucketOf, forward, predictLogits, FlatAdam, makeTrainer, readStep, setIm2colMax, filterGrad3, lossFrom, lossParts, mulberry32, hashStr, splitByGame, buildModel, paramCount, Sampler, toTensors, trainStep, evaluate, makeValSet, playVsRandom, exportWeights, importWeights, snapshot, restoreSnapshot, snapToJson };
 if (typeof module !== 'undefined' && module.exports) module.exports = GM; else root.GM = GM;
 })(typeof self !== 'undefined' ? self : this);

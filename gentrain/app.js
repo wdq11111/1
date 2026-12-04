@@ -14,7 +14,7 @@ function gpuState() {
   let m = {}, peak = {}; try { m = tf.memory(); peak = (tf.getBackend() === 'webgpu' && tf.backend().bufferManager.gioBudget) || {}; } catch (e) {}
   return (T.cfg ? T.cfg.name + ' ' : '') + 'step ' + T.step + ' | ' + tf.getBackend() + ' | 张量 ' + m.numTensors + ' | 张量字节 ' + mb(m.numBytes) + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 峰值在用 ' + mb(peak.peakUsed) + ' / 已分配 ' + mb(peak.peakAllocated) + ' | 拒绝分配 ' + (peak.denied || 0) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
 }
-const VERSION = 'v10';
+const VERSION = 'v11';
 function hbLoad() { try { return JSON.parse(localStorage.getItem('gio_hb') || 'null'); } catch (e) { return null; } }
 function heartbeat(tag) {          // 心跳写进 localStorage：页面被系统直接杀掉时，刷新后还能看到最后的显存记录
   const st = (tag ? tag + ' | ' : '') + gpuState(); dbg.push(st); if (dbg.length > 8) dbg.shift();
@@ -58,7 +58,7 @@ async function gpuBarrier(plan, phase, end, total) {
   await yieldNow();
 }
 async function takeSnap() {
-  const s = await GM.snapshot(T.model, T.trainer);
+  const s = await GM.snapshot(T.model, T.trainer, T.trainer?.name === 'splitk');
   T.snap = Object.assign(s, { step: T.step, samples: T.samples, ema: T.ema, cfg: T.cfg, hist: T.hist.slice(-600), valHist: T.valHist.slice() }); return T.snap;
 }
 
@@ -84,7 +84,7 @@ async function initBackend() {
   for (const b of order) {
     try {
       if (b === 'webgpu' && !navigator.gpu) continue;
-      if (b === 'webgpu') { const ad = await navigator.gpu.requestAdapter(); if (!ad) { log('WebGPU 没有可用的 GPU 适配器，跳过'); continue; } T.adapter = { maxBufferSize: ad.limits.maxBufferSize, maxStorageBufferBindingSize: ad.limits.maxStorageBufferBindingSize, info: ad.info && [ad.info.vendor, ad.info.architecture, ad.info.device].filter(Boolean).join(' ') }; tf.env().set('WEBGPU_DEFERRED_SUBMIT_BATCH_SIZE', 4); }
+      if (b === 'webgpu') { const ad = await navigator.gpu.requestAdapter(); if (!ad) { log('WebGPU 没有可用的 GPU 适配器，跳过'); continue; } T.adapter = { maxBufferSize: ad.limits.maxBufferSize, maxStorageBufferBindingSize: ad.limits.maxStorageBufferBindingSize, info: ad.info && [ad.info.vendor, ad.info.architecture, ad.info.device].filter(Boolean).join(' '), shaderF16: !!ad.features?.has('shader-f16') }; tf.env().set('WEBGPU_DEFERRED_SUBMIT_BATCH_SIZE', 4); }
       const ok = await tf.setBackend(b); await tf.ready(); if (ok && tf.getBackend() === b) { if(b === 'webgl') tf.env().set('WEBGL_DELETE_TEXTURE_THRESHOLD', 256 * 1048576); return b; }
     } catch (e) { log('后端 ' + b + ' 初始化失败：' + (e && e.message || e)); }
   }
@@ -142,8 +142,20 @@ function newModel(cfg) {
 }
 function gradKind(cfg = T.cfg) {
   const mode = $('grad').value, b = tf.getBackend();
-  if (mode === 'cpu' && b !== 'cpu' || mode === 'tiled' && b !== 'webgpu' || !mode || mode === 'auto') return b === 'cpu' ? 'cpu' : cfg && cfg.C * cfg.N > 192 ? 'packed' : b === 'webgpu' ? 'builtin' : 'custom';
+  if (mode === 'splitk' && splitkQualified(cfg, batchSize(), memPlan(cfg))) return 'splitk';
+  if (mode === 'cpu' && b !== 'cpu' || mode === 'tiled' && b !== 'webgpu' || mode === 'splitk' || !mode || mode === 'auto') return b === 'cpu' ? 'cpu' : cfg && cfg.C * cfg.N > 192 ? 'packed' : b === 'webgpu' ? 'builtin' : 'custom';
   return mode;
+}
+function batchSize() { return Math.max(1, Math.min(256, parseInt($('bs').value) || 64)); }
+function canSplitk(cfg, bs) {
+  return !!cfg && cfg.C === 48 && cfg.N === 4 && bs <= 64 &&
+    tf.getBackend() === 'webgpu' && GIOWebGPUSpeed.available(tf);
+}
+let qualification = null;
+const qualificationKey = (bs, plan) => [bs, plan.micro, plan.crop, !!plan.turbo].join('/');
+function splitkQualified(cfg, bs, plan) {
+  return canSplitk(cfg, bs) && qualification && qualification.device === tf.backend().device &&
+    qualification.key === qualificationKey(bs, plan);
 }
 // Explicit fast mode remains available for small/tiny, but never bypasses the
 // conservative medium/large cap. Logical batch and model dimensions stay unchanged.
@@ -256,18 +268,31 @@ async function autoResumeIfNeeded() {
 async function trainLoop() {
   if (T.running || T.finishing || restarting) return;
   T.running = true; T.stopRequested = false; T.gpuLost = false; T.t0 = performance.now(); T.trims = 0; dbg.length = 0; T.snap = null; refreshButtons();
-  const bs = Math.max(1, Math.min(256, parseInt($('bs').value) || 64)), base = parseFloat($('lr').value) || 1e-3;
+  const bs = batchSize(), base = parseFloat($('lr').value) || 1e-3;
   $('bs').value = bs; T.total = parseInt($('total').value) || 30000;
-  const valEvery = Math.max(10, parseInt($('valEvery').value) || 500), plan = memPlan(T.cfg);
+  const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
+  let plan = memPlan(T.cfg);
   const barrier = (phase, end, total) => gpuBarrier(plan, phase, end, total);
   let lastCk = T.step, tPrev = performance.now(), sPrev = T.step, failed = false; T.tWin = performance.now(); T.tWinStep = T.step; T.tSample = 0;
   try {
+    // A previous listener must not restart the page on a scoped qualification
+    // error. Install the live training listener after selecting the trainer.
+    devGen++;
+    heartbeatStart(); heartbeat('初始化 ' + plan.name); startWatchdog(); await startWake();
+    if ($('grad').value === 'splitk') await qualifySplitk(T.cfg, bs, plan);
+    await ensureTrainer();
+    const accelerated = T.trainer.name === 'splitk';
+    if (accelerated) plan = GIOTrainerBench.speedPlan(plan, T.trainer.name);
+    const shapePlan = accelerated ? { ...plan, cap: Math.min(304, plan.cap) } : plan;
+    const shapeEpochs = new Map();
     if (tf.getBackend() === 'webgpu') { const b = installBudget(); b.hard = plan.hard * GIOGpuBudget.MiB; b.peakUsed = gpuUsed(); b.peakAllocated = gpuAlloc(); b.denied = 0; }
-    watchDevice(); heartbeatStart(); heartbeat('初始化 ' + plan.name); startWatchdog(); await startWake();
-    await ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: Date.now() & 0xffff, crop: plan.crop });
+    watchDevice();
+    const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: Date.now() & 0xffff, crop: plan.crop });
     const valSet = ensureValSet();
     log('开始训练：' + T.cfg.name + '，逻辑批 ' + bs + '，实际分批 ' + Math.min(bs, plan.micro || bs) + '，梯度 ' + T.trainer.name + '，显存模式 ' + plan.name + '，GPU 缓冲上限 ' + plan.hard + ' MiB');
-    await barrier('startup', 0, 0); await takeSnap();
+    await gpuBarrier(shapePlan, 'startup', 0, 0);
+    if (accelerated) { const b = installBudget(); b.peakUsed = gpuUsed(); b.peakAllocated = gpuAlloc(); }
+    await takeSnap();
     // First save must be durable before enabling automatic recovery. It includes Adam.
     const saved = await saveCkpt(true, true); T.durable = saved || T.durable;
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: T.durable && D.cached && !T.stopRequested ? 1 : 0, v9: 1, settings: getSettings(), data: !!D.cached, failedBackend: null, failedVersion: null, safeMode: null, forceAutoGrad: false }));
@@ -276,28 +301,42 @@ async function trainLoop() {
       while (document.hidden && T.running) { touch(); await sleep(500); }
       if (!T.running) break;
       const tS0 = performance.now(); const raw = S.nextBatch(bs); T.tSample = (T.tSample || 0) + performance.now() - tS0; T.lastShape = [Math.min(bs, plan.micro || bs), ...raw.crop, GIO.NC].join('×');
+      // A newly encountered shape may need a full set of buffers while the
+      // inactive shape's pool is still resident. Leave room before dispatch.
+      if (accelerated && shapeEpochs.get(T.lastShape) !== T.trims) {
+        const pixels = Math.min(bs, plan.micro || bs) * raw.crop[0] * raw.crop[1];
+        // A full 64 x 26 x 26 step allocated 381 MiB in the WebGPU test.
+        // Reserve 400 MiB at that shape and scale the spatial portion.
+        const reserve = Math.ceil(32 + 368 * pixels / (64 * GIO.NT));
+        const cap = Math.min(plan.cap, plan.hard - reserve);
+        if (gpuAlloc() > cap * GIOGpuBudget.MiB) await gpuBarrier({ ...plan, cap }, 'shape', bs, bs);
+      }
+      const beforeStepTrims = T.trims;
       let r, p = null, g, v;
       if (plan.turbo) {
         // 极速：连续提交，不逐步等 GPU；每 10 步读一次损失并做一次 GPU 栅栏（显存护栏仍在每次分配前生效）
-        const sync = T.step < 10 || (T.step + 1) % 10 === 0 || T.step + 1 === T.total;
+        let sync = T.step < 10 || (T.step + 1) % 10 === 0 || T.step + 1 === T.total;
         const tt = GM.toTensors(raw);
         try { r = T.trainer.step(tt, lrAt(T.step, base, T.total), 1); } finally { tf.dispose(Object.values(tt)); }
-        try { if (sync) { p = (await r.pol.data())[0]; g = (await r.gnorm.data())[0]; v = (await r.val.data())[0]; } } finally { tf.dispose(r); r = null; }
+        if (accelerated && gpuAlloc() >= plan.cap * GIOGpuBudget.MiB) sync = true;
+        try { if (sync) [p, v, g] = await GM.readStep(r, tf.getBackend() === 'webgpu'); } finally { tf.dispose(r); r = null; }
         if (sync) { if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档'); await barrier('update', bs, bs); }
       } else {
         try {
           r = await T.trainer.stepBounded(raw, lrAt(T.step, base, T.total), 1, { barrier, before: (start, end, total) => { if (restarting || T.gpuLost) throw Error('GPU restart pending'); if (T.step < 10 || start === 0) heartbeat('开始分批 ' + start + '-' + end + '/' + total); } });
-          p = (await r.pol.data())[0]; g = (await r.gnorm.data())[0]; v = (await r.val.data())[0];
+          [p, v, g] = await GM.readStep(r, accelerated);
           if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档');
         } finally { if (r) tf.dispose(r); }
       }
       if (restarting || T.gpuLost) return;
+      if (accelerated && beforeStepTrims === T.trims) shapeEpochs.set(T.lastShape, T.trims);
       T.step++; T.samples += bs; touch(); if (p != null) T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05;
       if (T.step <= 10 || T.step % 10 === 0 || T.step === T.total) { T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); const now = performance.now(); const sps = (T.step - sPrev) * bs / Math.max(0.001, (now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step; refreshStats(); heartbeat('步已完成'); if (T.step % 50 === 0 || T.step <= 10) drawChart(); }
       if (T.step <= 5 || T.step % 100 === 0) log('第 ' + T.step + ' 步 | loss ' + fmt(p) + ' | ' + gpuState());
       if (T.step % 100 === 0) { const now = performance.now(), n = T.step - (T.tWinStep || 0); if (T.tWin && n > 0) log('耗时拆解（最近 ' + n + ' 步）：每步共 ' + ((now - T.tWin) / n).toFixed(0) + ' ms，其中 CPU 准备数据 ' + (T.tSample / n).toFixed(0) + ' ms，其余（GPU 计算/等待/存档/验证）' + ((now - T.tWin - T.tSample) / n).toFixed(0) + ' ms'); T.tWin = now; T.tWinStep = T.step; T.tSample = 0; }
       if (T.step === 1 || T.step === 5 || T.step === 10 || T.step - lastCk >= SNAP_EVERY || T.step === T.total) { heartbeat('存档开始'); await takeSnap(); if (await saveCkpt(true, true)) { lastCk = T.step; T.durable = true; } touch(); heartbeat('存档结束'); }
       if (T.running && T.step % valEvery === 0 && valSet) {
+        if (accelerated && gpuAlloc() > shapePlan.cap * GIOGpuBudget.MiB) await gpuBarrier(shapePlan, 'pre-validation', 0, 0);
         heartbeat('验证开始'); const ev = await GM.evaluate(T.model, valSet, barrier, () => T.stopRequested); if (!ev) break; T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
         log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '%'); refreshStats(); drawChart(); touch(); heartbeat('验证结束');
       }
@@ -318,25 +357,140 @@ function gpuUsed() { try { return tf.backend().bufferManager.numBytesUsed; } cat
 function gpuAlloc() { try { return tf.backend().bufferManager.numBytesAllocated; } catch(e) { return 0; } }
 function onTrain() { if (T.running || T.finishing || T.busy || restarting) return; try { if (!T.model || T.cfg.name !== $('preset').value || T.fresh !== false || T.step >= (parseInt($('total').value) || 30000)) { newModel(currentCfg()); } T.fresh = false; autoSet({on:0,tries:0,restarts:0}); trainLoop(); } catch(e) { log('启动训练失败（保留旧存档）：'+(e.message||e)); refreshButtons(); } }
 
-async function onBench() {
-  setBusy(true); let m, init;
-  try {
-    const cfg = currentCfg(), plan = memPlan(cfg), bs = Math.max(1, Math.min(256, parseInt($('bs').value) || 64));
-    if (tf.getBackend() === 'webgpu') { const b = installBudget(); b.hard = plan.hard * GIOGpuBudget.MiB; }
-    m = GM.buildModel(cfg); init = m.getWeights().map(w => w.clone());
-    const modes = tf.getBackend() === 'cpu' ? ['cpu'] : ['builtin','custom','packed'];
-    const barrier = (phase,end,total) => gpuBarrier(plan,phase,end,total);
-    const sampler = () => new GM.Sampler(D.train,{seed:7,poolSize:16,crop:plan.crop});
-    const rows = []; log('安全测速：同样初始权重与采样，逻辑批 ' + bs + '，分批 ' + Math.min(bs,plan.micro||bs) + '，每种实现只跑 1 次预热 + 2 次计时，不试超大批。');
-    for (const kind of modes) {
-      m.setWeights(init); const tr = GM.makeTrainer(m,{grad:kind,micro:plan.micro}); const S = sampler();
-      try { const run = async () => { const r = await tr.stepBounded(S.nextBatch(bs),1e-4,1,{barrier}); try { const q=(await r.pol.data())[0], g=(await r.gnorm.data())[0]; if(!Number.isFinite(q)||!Number.isFinite(g)) throw Error('NaN/Inf'); } finally {tf.dispose(r);} };
-        await run(); const t = performance.now(); await run(); await run(); const sps = 2000*bs/(performance.now()-t); rows.push({kind,sps}); log(kind + ' · ' + sps.toFixed(1) + ' 样本/秒');
-      } finally { tr.dispose(); }
+const BENCH_STALL_MS = 25000;
+function benchWorker(options, checked) {
+  return new Promise((resolve, reject) => {
+    let worker;
+    try { worker = new Worker('bench-worker.js?v=' + VERSION.slice(1)); }
+    catch (e) { resolve({ unsupported: String(e.message || e) }); return; }
+    let timer, phase = '启动 Worker', started = false;
+    const finish = (error, data) => {
+      clearTimeout(timer);
+      worker.terminate();
+      if (error) reject(error); else resolve(data);
+    };
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const reason = phase + ' 超过 ' + BENCH_STALL_MS / 1000 + ' 秒';
+        if (!started && options.kind === 'builtin') finish(null, { unsupported: reason });
+        else finish(Error(reason));
+      }, BENCH_STALL_MS);
+    };
+    worker.onmessage = ({ data }) => {
+      if (data.type === 'progress') { started = true; phase = data.phase; arm(); }
+      else if (data.type === 'checked') checked(data.check, data.diff);
+      else if (data.type === 'done') finish(null, data);
+      else if (data.type === 'unsupported') finish(null, { unsupported: data.reason });
+      else if (data.type === 'error') finish(Error(data.reason));
+    };
+    worker.onerror = e => {
+      e.preventDefault();
+      const reason = e.message || 'Worker 加载或运行失败';
+      if (started) finish(Error(reason)); else finish(null, { unsupported: reason });
+    };
+    worker.onmessageerror = () => finish(Error('Worker 消息无法解码'));
+    arm();
+    try { worker.postMessage({ ...options, submitBatch: tf.env().get('WEBGPU_DEFERRED_SUBMIT_BATCH_SIZE') }); }
+    catch (e) { finish(e); }
+  });
+}
+async function benchDeadline(run) {
+  let timer, done = false, rejectDeadline;
+  const deadline = new Promise((_, reject) => { rejectDeadline = reject; });
+  const fail = (reason) => {
+    const e = Error(reason); e.deviceUncertain = true; done = true; rejectDeadline(e);
+  };
+  const dev = tf.getBackend() === 'webgpu' ? tf.backend().device : null;
+  if (dev) dev.lost.then(info => { if (!done) fail('GPU 设备丢失：' + (info.message || info.reason)); });
+  const job = run({
+    cancelled: () => done,
+    progress(phase) {
+      if (T.running) touch();
+      clearTimeout(timer);
+      timer = setTimeout(() => fail(phase + ' 超过 ' + BENCH_STALL_MS / 1000 + ' 秒'), BENCH_STALL_MS);
     }
-    const best=rows.reduce((a,b)=>a.sps>b.sps?a:b); $('grad').value=best.kind; $('sSps').textContent=Math.round(best.sps); log('测速完成：' + best.kind + '（不会更改训练模型/存档）');
-  } catch(e) { log('✖ 安全测速失败：' + (e.message||e) + '。请刷新后使用更省的模式；旧存档未修改。'); }
-  finally { if(init) tf.dispose(init); if(m) m.dispose(); setBusy(false); }
+  });
+  try { return await Promise.race([job, deadline]); }
+  finally { done = true; clearTimeout(timer); }
+}
+function benchOnPage(options, checked) {
+  return benchDeadline(hooks => GIOTrainerBench.run(tf, GM, GIOGpuBudget, options, { ...hooks, checked }));
+}
+function checkBatch(bs, plan) {
+  return new GM.Sampler(D.train, { seed: 17, poolSize: 16, crop: plan.crop, imitateAll: true }).nextBatch(Math.min(4, bs));
+}
+async function qualifySplitk(cfg, bs, plan) {
+  if (splitkQualified(cfg, bs, plan)) return;
+  const fallback = reason => { log('splitk 跳过，使用自动安全路径：' + reason); $('grad').value = 'auto'; };
+  if (!canSplitk(cfg, bs)) { fallback('需要 WebGPU、small 与批大小 ≤64'); return; }
+  try {
+    const opts = { cfg, plan, checkRaw: checkBatch(bs, plan) };
+    const { check } = await benchOnPage({ ...opts, kind: 'builtin' });
+    const { diff } = await benchOnPage({ ...opts, kind: 'splitk', reference: check });
+    const report = GIOTrainerBench.checkDiff(diff);
+    qualification = { device: tf.backend().device, key: qualificationKey(bs, plan) };
+    log('训练设备 FP32 自检通过 · ' + report);
+  } catch (e) {
+    fallback(e.message || e);
+    if (e.deviceUncertain) throw e;  // let the existing checkpoint recovery refresh a stalled device
+  }
+}
+async function onBench() {
+  if (T.busy || T.running || T.finishing || restarting || !D.train.length) return;
+  setBusy(true);
+  try {
+    const cfg = currentCfg(), plan = memPlan(cfg), bs = batchSize(), b = tf.getBackend();
+    const testNew = canSplitk(cfg, bs);
+    const modes = b === 'cpu' ? ['cpu'] : testNew ? ['builtin', 'splitk'] : ['builtin', 'packed', 'custom'];
+    const s = new GM.Sampler(D.train, { seed: 7, poolSize: 16, crop: plan.crop });
+    const start = performance.now(), timedRaw = s.nextBatch(bs), sampleMs = performance.now() - start;
+    const checkRaw = b === 'cpu' ? null : checkBatch(bs, plan);
+    const rows = [];
+    let reference = null, useWorker = b === 'webgpu' && typeof Worker !== 'undefined';
+    if (useWorker) {
+      // Keep the current model, release the idle page's free pool before
+      // opening a second device. Only one benchmark device exists at a time.
+      await benchDeadline(async ({ progress, cancelled }) => {
+        progress('清理页面空闲 GPU 缓冲');
+        await GIOGpuBudget.drain(tf.backend(), 0, cancelled);
+      });
+    }
+    log('测速：同样初始权重、同一批 ' + bs + '×' + timedRaw.crop.join('×') + '，2 步预热、4 步逐步计时。');
+    log('本次采样 ' + sampleMs.toFixed(1) + ' ms，计时含张量上传、训练和等待，采样与存档另计。');
+    if (checkRaw) log('数值自检使用独立的 ' + checkRaw.B + ' 样本批，全参数与 Adam m/v 门槛 ' + GIOTrainerBench.TOLERANCE);
+    for (const kind of modes) {
+      if (kind !== 'builtin' && checkRaw && !reference) { log(kind + ' 跳过：builtin 没有返回可用的自检基准'); continue; }
+      const options = { cfg, plan, kind, timedRaw, checkRaw, reference: kind === 'builtin' ? null : reference };
+      const checked = (check, diff) => {
+        if (kind === 'builtin') reference = check;
+        if (diff) log(kind + ' 自检通过 · ' + GIOTrainerBench.checkDiff(diff));
+      };
+      try {
+        log('开始测速 ' + kind);
+        let result = useWorker ? await benchWorker(options, checked) : null;
+        if (result && result.unsupported) {
+          log('测速 Worker 不可用（' + result.unsupported + '），在当前设备执行，等待有超时保护。');
+          useWorker = false;
+          result = null;
+        }
+        if (!result) result = await benchOnPage(options, checked);
+        if (kind === 'splitk' && !useWorker) qualification = { device: tf.backend().device, key: qualificationKey(bs, plan) };
+        const { ms, sps, peakUsed, peakAllocated } = result.stats;
+        rows.push({ kind, sps });
+        log(kind + ' · ' + ms.toFixed(2) + ' ms/步 · ' + sps.toFixed(1) + ' 样本/秒' +
+          (peakAllocated == null ? '' : ' · TF.js 峰值在用 ' + mb(peakUsed) + ' / 已分配 ' + mb(peakAllocated)));
+      } catch (e) {
+        log(kind + ' 跳过：' + (e.message || e));
+        if (e.deviceUncertain) { log('当前 WebGPU 设备未响应，跳过其余依赖该设备的路径。'); break; }
+      }
+    }
+    if (!rows.length) { if (testNew) $('grad').value = 'builtin'; log('测速结束：没有通过的路径'); return; }
+    const best = rows.reduce((a, b) => b.sps > a.sps ? b : a);
+    $('grad').value = best.kind; $('sSps').textContent = Math.round(best.sps);
+    log('测速完成，已选择 ' + best.kind);
+  } catch (e) { log('✖ 测速出错：' + (e.message || e)); }
+  finally { setBusy(false); }
 }
 
 // ---------- 对局测试 ----------
@@ -427,7 +581,12 @@ async function main() {
   const b = await initBackend();
   $('backendMode').value = b; $('backendMode').onchange = () => { autoOff(); localStorage.setItem('gio_backend',$('backendMode').value); localStorage.setItem('gio_load_cached','1'); location.reload(); };
   $('grad').querySelector('[value=cpu]').disabled = b !== 'cpu';
-  if (b === 'webgpu') { installBudget(); }
+  $('grad').querySelector('[value=splitk]').disabled = b !== 'webgpu';
+  if (b === 'webgpu') {
+    installBudget();
+    const f16 = !!tf.backend().device.features?.has('shader-f16');
+    log('shader-f16：适配器 ' + (T.adapter?.shaderF16 ? '支持' : '未报告支持') + '，TF.js 设备 ' + (f16 ? '已启用' : '未启用') + '。v11 分块反传使用 FP32。');
+  }
   const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
   log('后端：' + b + ' | 版本 ' + VERSION); envInfo(); drawChart(); await probeCkpt(); refreshButtons(); checkLastRun();
   window.__gio = { D, T, log, memPlan, gpuBarrier };

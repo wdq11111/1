@@ -29,8 +29,9 @@ async function fence(backend) {
 }
 // Only called after fence resolves. Retain compatible empty pools: TF.js releaseBuffer
 // expects a Map entry for each usage/size key. Pool evictions never touch usedBuffers.
-async function drain(backend, cap = Infinity) {
+async function drain(backend, cap = Infinity, cancelled) {
   await fence(backend);
+  if (cancelled && cancelled()) return 0;
   const bm = backend.bufferManager;
   if (bm.numBytesAllocated <= cap) return 0;
   let freed = 0, count = 0;
