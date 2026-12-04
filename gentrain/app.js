@@ -129,13 +129,17 @@ function newModel(cfg) {
   log('新建模型 C=' + cfg.C + ' N=' + cfg.N + '，参数 ' + (GM.paramCount(T.model) / 1e3).toFixed(0) + 'k');
 }
 function gradKind() { return $('grad').value; }
-function microFor(cfg) { return cfg && cfg.C * cfg.N > 192 ? 32 : 0; }   // 比 small 大的模型：每 32 个样本算一次梯度再相加（结果等价，显存减半）
+// 显存方案。比 small 大的模型：只用一种地图尺寸（26×26），显存需求固定、缓存不会越攒越多；每 16 个样本算一份梯度再相加（结果等价）。
+// small 及以下：沿用已在 iPad 上跑通的方案（9 种裁剪尺寸，更快）。
+function memPlan(cfg) { const big = !!cfg && cfg.C * cfg.N > 192; return big ? { big, crop: false, micro: 16, valBs: 16, cap: 1024 } : { big, crop: true, micro: 0, valBs: 128, cap: 640 }; }
+function microFor(cfg) { return memPlan(cfg).micro; }
 function mkTrainer() { return GM.makeTrainer(T.model, { grad: gradKind(), micro: microFor(T.cfg) }); }
 function ensureTrainer() { if (!T.trainer || T.trainer.name !== gradKind() || (T.trainer.micro || 0) !== microFor(T.cfg)) { if (T.trainer) T.trainer.dispose(); T.trainer = mkTrainer(); log('卷积梯度实现：' + $('grad').selectedOptions[0].textContent + '（Adam 动量已重置）'); } }
 function currentCfg() { const k = $('preset').value; return Object.assign({ name: k }, GM.PRESETS[k]); }
 function ensureValSet() {
-  if (D.valSet) return D.valSet; if (!D.val.length) { log('没有验证局，验证指标不可用'); return null; }
-  const t0 = performance.now(); D.valSet = GM.makeValSet(D.val, 4, 128, 777); log('验证集准备完成（' + D.valSet.length * 128 + ' 个样本，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）'); return D.valSet;
+  const vb = memPlan(T.cfg).valBs; if (D.valSet && D.valBs === vb) return D.valSet; if (!D.val.length) { log('没有验证局，验证指标不可用'); return null; }
+  if (D.valSet) { D.valSet.forEach(b => Object.values(b.tensors).forEach(x => x.dispose())); D.valSet = null; }
+  const t0 = performance.now(); D.valSet = GM.makeValSet(D.val, 512 / vb, vb, 777); D.valBs = vb; log('验证集准备完成（' + D.valSet.length * vb + ' 个样本，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）'); return D.valSet;
 }
 function lrAt(step, base, total) { const w = 100; if (step < w) return base * (step + 1) / w; const p = Math.min(1, (step - w) / Math.max(1, total - w)); return base * (0.1 + 0.9 * 0.5 * (1 + Math.cos(Math.PI * p))); }
 
@@ -216,11 +220,12 @@ async function autoResumeIfNeeded() {
 async function trainLoop() {
   if (T.running) return; T.running = true; refreshButtons(); await startWake();
   const bs = parseInt($('bs').value) || 64, base = parseFloat($('lr').value) || 1e-3; T.total = parseInt($('total').value) || 30000; const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
-  ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff), crop: true });
+  ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff), crop: memPlan(T.cfg).crop });
+  const plan = memPlan(T.cfg);
   let valSet = ensureValSet(); const hadAdam = T.step > 0 && T.trainer.opt && T.trainer.opt.t > 0;
-  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.trainer.micro ? '，每 ' + T.trainer.micro + ' 个样本分一份算梯度（省显存）' : '') + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
+  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (plan.big ? '，省显存模式（固定 26×26，每 ' + T.trainer.micro + ' 个样本分一份算梯度）' : '') + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
   let tPrev = performance.now(), sPrev = T.step, lastCk = T.step, lastSnap = T.step, consec = 0, recovered = 0, restoredAt = -1;
-  T.t0 = performance.now(); T.trims = 0; T.snap = null; dbg.length = 0; watchDevice(); restarting = false;
+  T.t0 = performance.now(); T.trims = 0; T.memLogFrom = T.step; T.snap = null; dbg.length = 0; watchDevice(); restarting = false;
   { const a = autoGet() || {}; let hasData = false; try { hasData = !!(await idbGet('data')); } catch (e) {}
     autoSet(Object.assign(a, { on: 1, settings: getSettings(), data: hasData })); if (!hasData) log('（数据没缓存到本机：万一卡住只能手动续跑）'); }
   startWatchdog();
@@ -241,10 +246,12 @@ async function trainLoop() {
       if (!T.snap) { await takeSnap(); heartbeat(); }
       const t = GM.toTensors(S.nextBatch(bs)); T.lastShape = t.x.shape.join('×'); let r;
       try { r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0); } finally { Object.values(t).forEach(x => x.dispose()); }
-      T.step++; T.samples += bs; touch(); if (trimGpuPool(POOL_CAP_MB)) T.trims++;
+      T.step++; T.samples += bs; touch();
       if (T.step % 10 === 0) {
         const p = (await r.pol.data())[0], g = (await r.gnorm.data())[0]; Object.values(r).forEach(x => x.dispose());
         if (!isFinite(p) || !isFinite(g)) { log('✖ 损失出现 NaN/Inf，已停止。建议降低学习率或换 WebGL 后端重试。'); T.running = false; break; }
+        if (trimGpuPool(plan.cap)) T.trims++;
+        if (T.step % 100 === 0 && T.step - (T.memLogFrom || 0) <= 1000) { let gm = {}; try { gm = tf.memory(); } catch (e) {} log('第 ' + T.step + ' 步 | GPU 已分配 ' + mb(gm.numBytesAllocatedInGPU) + ' | 张量 ' + gm.numTensors + ' | 释放缓冲 ' + T.trims + ' 次'); }
         T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05; T.hist.push({ s: T.step, l: T.ema });
         const now = performance.now(), sps = (T.step - sPrev) * bs / ((now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step;
         refreshStats(); if (T.step % 50 === 0) { drawChart(); heartbeat(); }
