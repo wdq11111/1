@@ -103,7 +103,12 @@ async function loadGames(file, maxGames) {
   return recs;
 }
 async function onDataFile(ev) {
-  const f = ev.target.files[0]; if (!f) return; setBusy(true);
+  const f = ev.target.files[0]; if (!f) return; const ok = await loadData(f); ev.target.value = '';
+  if (ok) { try { const buf = await f.arrayBuffer(); await idbPut('data', { buf, name: f.name, maxGames: parseInt($('maxGames').value) || 5000, at: Date.now() }); log('数据已缓存到本机（自动刷新后不用重新选文件）'); }
+    catch (e) { log('数据没能缓存到本机：' + (e.message || e) + '（自动刷新后需要手动重新选文件）'); } }
+}
+async function loadData(f) {
+  setBusy(true); let ok = false;
   try {
     const t0 = performance.now(); const recs = await loadGames(f, parseInt($('maxGames').value) || 5000);
     if (!recs.length) throw new Error('文件里没有读到对局');
@@ -111,9 +116,9 @@ async function onDataFile(ev) {
     D.trainMoves = D.train.reduce((s, r) => s + r.nmoves, 0); let mv = recs.reduce((s, r) => s + r.nmoves, 0);
     const minStar = Math.min.apply(null, recs.map(r => Math.min(r.stars[0], r.stars[1])));
     $('dataInfo').innerHTML = '<span class="ok">已载入 ' + recs.length + ' 局</span>（训练 ' + D.train.length + ' / 验证 ' + D.val.length + '，按整局划分），共 ' + (mv / 1e6).toFixed(2) + ' 百万步走子，双方星级最低 ' + minStar + '，用时 ' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒';
-    log('数据载入完成：' + recs.length + ' 局，训练 ' + D.train.length + '，验证 ' + D.val.length);
+    log('数据载入完成：' + recs.length + ' 局，训练 ' + D.train.length + '，验证 ' + D.val.length); ok = true;
   } catch (e) { $('dataInfo').innerHTML = '<span class="bad">载入失败：' + String(e.message || e).replace(/</g, '&lt;') + '</span>'; log('载入失败：' + (e.message || e)); }
-  setBusy(false); ev.target.value = '';
+  setBusy(false); return ok;
 }
 
 // ---------- 模型 ----------
@@ -157,6 +162,54 @@ async function startWake() { try { if (navigator.wakeLock) { wakeLock = await na
 function stopWake() { try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (e) {} }
 document.addEventListener('visibilitychange', () => { if (document.hidden && T.running) log('⚠ 页面进了后台，训练可能被系统暂停'); else if (T.running) startWake(); });
 
+// ---------- 看门狗 + 自动刷新续跑 ----------
+// Safari 的 WebGPU 出错时有时直接卡死（读数一直不返回，也不报错），页面内没法救。
+// 办法：步数长时间不动或出错 → 把最近的快照存进本机 → 刷新页面（拿到全新的 GPU）→ 自动载入缓存数据并从存档续跑。
+const STALL_MS = 60000;           // 60 秒步数不动就算卡死（正常一步不到 1 秒）
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'grad'];
+function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.imitAll = $('imitAll').checked; return o; }
+function applySettings(o) { if (!o) return; SETTING_IDS.forEach(k => { if (o[k] != null) $(k).value = o[k]; }); if (o.imitAll != null) $('imitAll').checked = o.imitAll; }
+function autoGet() { try { return JSON.parse(localStorage.getItem('gio_auto') || 'null'); } catch (e) { return null; } }
+function autoSet(o) { try { localStorage.setItem('gio_auto', JSON.stringify(o)); } catch (e) {} }
+function autoOff() { const a = autoGet(); if (a) { a.on = 0; autoSet(a); } }
+let restarting = false, wdTimer = null;
+function touch() { T.lastProgress = performance.now(); }
+function startWatchdog() {
+  stopWatchdog(); touch(); let hiddenSince = 0;
+  wdTimer = setInterval(() => {
+    if (!T.running || restarting) return;
+    if (document.hidden) { hiddenSince = hiddenSince || performance.now(); return; }
+    if (hiddenSince) { hiddenSince = 0; touch(); return; }       // 刚回到前台，重新计时
+    const idle = performance.now() - (T.lastProgress || performance.now());
+    if (idle > STALL_MS) autoRestart('训练卡住了（' + Math.round(idle / 1000) + ' 秒没有进展）');
+  }, 5000);
+}
+function stopWatchdog() { if (wdTimer) { clearInterval(wdTimer); wdTimer = null; } }
+async function autoRestart(reason) {
+  if (restarting) return; restarting = true; T.running = false; stopWatchdog();
+  log('⚠ ' + reason + ' | ' + gpuState()); if (dbg.length) log('出事前最后几次记录：\n  ' + dbg.slice(-4).join('\n  '));
+  const a = autoGet() || {}; a.why = reason + ' | ' + gpuState() + (dbg.length ? ' | 之前：' + dbg.slice(-2).join(' / ') : ''); autoSet(a);
+  if (a.data === false) { log('数据没有缓存在本机，没法自动续跑。请手动刷新页面、重新选数据文件，再点“从存档恢复”。'); restarting = false; return; }
+  try { if (T.snap) await saveCkpt(true, true); } catch (e) {}
+  log('⟳ 3 秒后自动刷新页面，然后从第 ' + (T.snap ? T.snap.step : '?') + ' 步接着跑 …');
+  setTimeout(() => location.reload(), 3000);
+}
+async function autoResumeIfNeeded() {
+  const a = autoGet(); if (!a || !a.on) return;
+  let c = null; try { c = await idbGet('ckpt'); } catch (e) {}
+  if (!c) { log('上次训练没有正常结束，但本机没有存档，没法续跑。'); autoOff(); return; }
+  a.tries = (c.step > (a.lastStep == null ? -1 : a.lastStep)) ? 1 : (a.tries || 0) + 1; a.lastStep = c.step; a.restarts = (a.restarts || 0) + 1;
+  if (a.tries > 3) { log('✖ 连续 3 次刷新后都卡在第 ' + c.step + ' 步，已停止自动续跑。建议把“卷积梯度”换一个，或把后端换成 WebGL 再试。'); a.on = 0; autoSet(a); return; }
+  autoSet(a);
+  if (a.why) log('上次中断原因：' + a.why); a.why = ''; autoSet(a);
+  log('⟳ 检测到上次训练中断（第 ' + a.restarts + ' 次自动续跑），正在从第 ' + c.step + ' 步恢复 …');
+  let d = null; try { d = await idbGet('data'); } catch (e) {}
+  if (!d) { log('本机没有缓存数据：请重新选数据文件，再点“从存档恢复”。'); return; }
+  $('maxGames').value = d.maxGames || 5000;
+  const ok = await loadData(new File([d.buf], d.name)); if (!ok) return;
+  applySettings(a.settings || c.settings); await onResume();
+}
+
 async function trainLoop() {
   if (T.running) return; T.running = true; refreshButtons(); await startWake();
   const bs = parseInt($('bs').value) || 64, base = parseFloat($('lr').value) || 1e-3; T.total = parseInt($('total').value) || 30000; const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
@@ -164,7 +217,10 @@ async function trainLoop() {
   let valSet = ensureValSet(); const hadAdam = T.step > 0 && T.trainer.opt && T.trainer.opt.t > 0;
   log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
   let tPrev = performance.now(), sPrev = T.step, lastCk = T.step, lastSnap = T.step, consec = 0, recovered = 0, restoredAt = -1;
-  T.t0 = performance.now(); T.trims = 0; T.snap = null; dbg.length = 0; watchDevice();
+  T.t0 = performance.now(); T.trims = 0; T.snap = null; dbg.length = 0; watchDevice(); restarting = false;
+  { const a = autoGet() || {}; let hasData = false; try { hasData = !!(await idbGet('data')); } catch (e) {}
+    autoSet(Object.assign(a, { on: 1, settings: getSettings(), data: hasData })); if (!hasData) log('（数据没缓存到本机：万一卡住只能手动续跑）'); }
+  startWatchdog();
   // 出错时：打印崩溃前的记录 → 重建 GPU → 回到最近的内存快照 → 接着跑
   const handleCrash = async (e) => {
     log('✖ 训练出错：' + ((e && e.message) || e)); console.error(e);
@@ -182,7 +238,7 @@ async function trainLoop() {
       if (!T.snap) { await takeSnap(); heartbeat(); }
       const t = GM.toTensors(S.nextBatch(bs)); T.lastShape = t.x.shape.join('×'); let r;
       try { r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0); } finally { Object.values(t).forEach(x => x.dispose()); }
-      T.step++; T.samples += bs;
+      T.step++; T.samples += bs; touch();
       if (T.step % 10 === 0) {
         const p = (await r.pol.data())[0], g = (await r.gnorm.data())[0]; Object.values(r).forEach(x => x.dispose());
         if (!isFinite(p) || !isFinite(g)) { log('✖ 损失出现 NaN/Inf，已停止。建议降低学习率或换 WebGL 后端重试。'); T.running = false; break; }
@@ -194,11 +250,18 @@ async function trainLoop() {
           let gm = {}; try { gm = tf.memory(); } catch (e) {}
           log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 训练损失 ' + fmt(T.ema) + (gm.numBytesAllocatedInGPU != null ? ' | GPU 已分配 ' + mb(gm.numBytesAllocatedInGPU) : '')); refreshStats(); drawChart(); }
         if (T.step - lastCk >= 1000) { lastCk = T.step; lastSnap = T.step; await saveCkpt(true); }          // 存档里同时有权重和 Adam
-        else if (T.step - lastSnap >= SNAP_EVERY) { lastSnap = T.step; await takeSnap(); }
+        else if (T.step - lastSnap >= SNAP_EVERY) { lastSnap = T.step; await takeSnap(); await saveCkpt(true, true); }   // 快照也写进本机，页面被杀也只丢 ≤250 步
         await yieldNow();
       } else { Object.values(r).forEach(x => x.dispose()); await yieldNow(); }
-    } catch (e) { if (!(await handleCrash(e))) break; }
+    } catch (e) {
+      if (restarting) break;
+      log('✖ 训练出错：' + ((e && e.message) || e)); console.error(e);
+      if (T.running && T.snap) { await autoRestart('训练出错，准备刷新页面换一个新的 GPU'); return; }
+      break;
+    }
   }
+  if (restarting) return;
+  stopWatchdog(); autoOff();
   T.running = false; stopWake(); heartbeatEnd(); if (!T.model && T.snap) { T.step = T.snap.step; T.samples = T.snap.samples; }
   drawChart(); refreshStats(); await saveCkpt(true); log(T.step >= T.total ? '训练完成' : '已停止（第 ' + T.step + ' 步）'); refreshButtons();
 }
@@ -343,7 +406,7 @@ async function saveCkpt(quiet, useCached) {
     let snap = null;
     if (T.model && !useCached) { try { snap = await takeSnap(); } catch (e) { if (T.snap) log('（这次没能从 GPU 读权重，改存上一个内存快照：第 ' + T.snap.step + ' 步）'); else throw e; } }
     snap = snap || T.snap;
-    await idbPut('ckpt', { json: GM.snapToJson(snap, snap.cfg, { step: snap.step, samples: snap.samples }), adam: snap.adam, step: snap.step, samples: snap.samples, cfg: snap.cfg, hist: snap.hist, valHist: snap.valHist, at: Date.now() }); T.hasCkpt = true;
+    await idbPut('ckpt', { json: GM.snapToJson(snap, snap.cfg, { step: snap.step, samples: snap.samples }), adam: snap.adam, step: snap.step, samples: snap.samples, cfg: snap.cfg, hist: snap.hist, valHist: snap.valHist, settings: getSettings(), at: Date.now() }); T.hasCkpt = true;
     $('ckInfo').textContent = '本机存档：第 ' + snap.step + ' 步（' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '）'; if (!quiet) log('已存到本机浏览器（第 ' + snap.step + ' 步）'); }
   catch (e) { $('ckInfo').textContent = '本机存档不可用：' + (e.message || e); if (!quiet) log('存档失败：' + (e.message || e)); }
   refreshButtons();
@@ -383,7 +446,7 @@ async function onClear() { const b = $('btnClear'); if (!clearArmed) { clearArme
 
 // ---------- 启动 ----------
 async function main() {
-  $('dataFile').addEventListener('change', onDataFile); $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.running = false; };
+  $('dataFile').addEventListener('change', onDataFile); $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.running = false; autoOff(); };
   $('btnResume').onclick = onResume; $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => saveCkpt(false, T.running); $('btnClear').onclick = onClear;
   const b = await initBackend();
   if (b === 'cpu') {
@@ -391,7 +454,7 @@ async function main() {
     $('grad').value = 'cpu';
   }
   const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
-  log('后端：' + b); envInfo(); drawChart(); await probeCkpt(); checkLastRun(); refreshButtons();
+  log('后端：' + b); envInfo(); drawChart(); await probeCkpt(); refreshButtons(); { const a = autoGet(); if (a && a.on) await autoResumeIfNeeded(); else checkLastRun(); }
   window.__gio = { D, T, log };      // 方便调试
 }
 main().catch(e => { log('✖ 启动失败：' + (e && e.message || e)); console.error(e); });
