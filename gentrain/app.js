@@ -1,12 +1,12 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v16';
+const VERSION = 'v17';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
 const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 2048, MB = 1048576;
-const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample'];
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW'];
 const editedSettings = new Set();
 let restarting = false, wakeLock = null, wdTimer = null;
 
@@ -23,13 +23,12 @@ function refreshButtons() {
   $('btnTrain').disabled = !gpu || !hasData || run || busy; $('btnResume').disabled = !gpu || !hasData || run || busy || !T.hasCkpt;
   $('btnStop').disabled = !T.running || busy; $('btnBench').disabled = !gpu || !hasData || run || busy;
   $('btnPlay').disabled = !T.eng || !hasData || run || busy; $('btnExport').disabled = !T.eng || run || busy; $('btnSave').disabled = !T.eng || run || busy;
-  for (const id of [...SETTING_IDS, 'imitAll', 'dataFile', 'maxGames', 'impFile', 'btnClear', 'btnCached']) $(id).disabled = run || busy;
+  for (const id of [...SETTING_IDS, 'dataFile', 'maxGames', 'impFile', 'btnClear', 'btnCached']) $(id).disabled = run || busy;
 }
-function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.imitAll = $('imitAll').checked; o.ver = VERSION; return o; }
+function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.ver = VERSION; return o; }
 function applySettings(o) {
   if (!o) return;
   for (const k of SETTING_IDS) if (o[k] != null && o[k] !== '') { if (k === 'preset' && !(o[k] in GEngine.PRESETS)) continue; $(k).value = o[k]; }
-  if (o.imitAll != null) $('imitAll').checked = !!o.imitAll;
   showModelInfo();
 }
 const batchSize = () => Math.max(16, Math.min(256, parseInt($('bs').value) || 64));
@@ -71,7 +70,7 @@ async function newModel(cfg) {
 async function ensureCapacity(bs) {          // 批大小比引擎容量大：带着权重和 Adam 重建
   if (T.eng && T.eng.Bcap >= bs) return;
   const snap = await T.eng.snapshot(), cfg = T.cfg;
-  await makeEngine(cfg, bs); T.eng.setWeights(snap.w.map(w => w.data)); T.eng.setAdam(snap.adam);
+  await makeEngine(cfg, bs); T.eng.setWeights(snap.w.map(w => w.data)); T.eng.setAdam(snap.adam); T.eng.setEma(snap.ema);
 }
 
 // ---------- 数据 ----------
@@ -135,7 +134,7 @@ async function checkpoint(quiet) {
   if (!T.eng) return false;
   try {
     const snap = await T.eng.snapshot(), cfg = Object.assign(GD.cleanCfg(T.cfg), { arch: GD.archOf(T.cfg) }), at = Date.now();
-    await idbPut('ckpt', { json: GD.snapToJson(snap, T.cfg, { step: T.step, samples: T.samples }), adam: snap.adam, step: T.step, samples: T.samples, cfg,
+    await idbPut('ckpt', { json: GD.snapToJson(snap, T.cfg, { step: T.step, samples: T.samples }), adam: snap.adam, ema: snap.ema, step: T.step, samples: T.samples, cfg,
       hist: T.hist.slice(-600), valHist: T.valHist.slice(), settings: getSettings(), at, ver: VERSION });
     T.hasCkpt = true; T.ckStep = T.step; setCkInfo(T.step, at); if (!quiet) log('已存到本机（第 ' + T.step + ' 步）'); refreshButtons(); return true;
   } catch (e) { log('存档失败：' + (e.message || e)); return false; }
@@ -197,11 +196,14 @@ function onMetrics(m) {
   if (m.bad > 0) { T.bad = (T.bad || 0) + m.bad; log('⚠ 有 ' + m.bad + ' 步出现 NaN/Inf，GPU 跳过了这些步的更新'); if (T.bad > 16) throw Error('反复出现 NaN/Inf'); }
   if (m.steps > 0) { T.ema = T.ema == null ? m.pol : T.ema * 0.7 + m.pol * 0.3; T.lastGn = m.gnorm; T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); }
 }
+// 验证两次：平均权重（主要成绩，导出/对局也用它）和当前权重（对照）
 async function validate(valSet) {
   heartbeat('验证开始'); touch();
-  const t0 = performance.now(), ev = await T.eng.evaluate(valSet, () => T.stopRequested || restarting); if (!ev) return;
-  T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
-  log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 策略损失 ' + ev.pol.toFixed(3) + '（' + ev.n + ' 个样本，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）');
+  const cancel = () => T.stopRequested || restarting, t0 = performance.now();
+  const ev = await T.eng.withEma(() => T.eng.evaluate(valSet, cancel)); if (!ev) return; touch();
+  const raw = await T.eng.evaluate(valSet, cancel); if (!raw) return;
+  T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc, raw1: raw.top1 });
+  log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 策略损失 ' + ev.pol.toFixed(3) + '（平均权重）｜当前权重 top1 ' + (raw.top1 * 100).toFixed(1) + '% 损失 ' + raw.pol.toFixed(3) + '（' + ev.n + ' 个样本，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）');
   refreshStats(); drawChart(); touch(); heartbeat('验证结束');
 }
 async function trainLoop() {
@@ -215,7 +217,8 @@ async function trainLoop() {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
     const feat = !!T.cfg.feat;
-    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: Date.now() & 0xffff, feat });
+    // 同时推进 256 局（以前 64 局）：相邻几批不再几乎是同一批对局的连续局面，梯度更“新鲜”
+    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
     const saved = await checkpoint(true);       // 先存一次，之后出错才能自动续跑
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, settings: getSettings(), ver: VERSION }));
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');
@@ -283,6 +286,7 @@ async function onResume(automatic) {
     const pw = GD.parseWeights(c.json);
     await makeEngine(pw.cfg, batchSize()); T.eng.setWeights(pw.weights);
     let adamOk = false; if (c.adam) { try { T.eng.setAdam(c.adam); adamOk = true; } catch (e) { log('Adam 动量没能恢复：' + (e.message || e)); } }
+    if (c.ema) { try { T.eng.setEma(c.ema); } catch (e) { log('平均权重没能恢复，从当前权重重新开始平均：' + (e.message || e)); } }
     T.step = c.step || 0; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.ema = T.hist.length ? T.hist[T.hist.length - 1].l : null;
     if (pw.cfg.name in GEngine.PRESETS) $('preset').value = pw.cfg.name; showModelInfo();
     if (pw.arch && pw.arch !== GD.archOf(pw.cfg)) log('提示：这是旧版（v1）权重，能载入，但效果会和原来略有不同。');
@@ -338,7 +342,7 @@ async function onPlay() {
   setBusy(true); $('playOut').textContent = '对局中…';
   try {
     const pool = D.val.length ? D.val : D.train, n = parseInt($('pgames').value) || 8, temp = parseFloat($('ptemp').value), t0 = performance.now();
-    const r = await GD.playVsRandom(T.eng, pool, n, { temp: isNaN(temp) ? 0.7 : temp, seed: Date.now() & 0xffff, maxTick: parseInt($('ptick').value) || 1000, onProgress: yieldNow });
+    const r = await T.eng.withEma(() => GD.playVsRandom(T.eng, pool, n, { temp: isNaN(temp) ? 0.7 : temp, seed: Date.now() & 0xffff, maxTick: parseInt($('ptick').value) || 1000, onProgress: yieldNow }));
     const msg = '模型 vs 随机：胜 ' + r.win + ' / 负 ' + r.lose + ' / 超时领先 ' + r.timeoutAhead + ' / 超时落后 ' + r.timeoutBehind + '（共 ' + r.n + ' 局，平均 ' + r.ticks + ' tick，' + ((performance.now() - t0) / 1000).toFixed(0) + ' 秒）';
     $('playOut').textContent = msg; log(msg);
   } catch (e) { $('playOut').textContent = '对局出错：' + (e.message || e); log('✖ 对局出错：' + (e.message || e)); }
@@ -352,7 +356,7 @@ async function saveFile(name, text) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
 async function onExport() {
-  try { const snap = await T.eng.snapshot(), json = GD.snapToJson(snap, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString() }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
+  try { const snap = await T.eng.snapshot(), json = GD.snapToJson({ w: snap.emaW }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: 'ema' }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
     await saveFile(name, json); log('已导出 ' + name + '（' + (json.length / MB).toFixed(2) + ' MB）'); }
   catch (e) { log('导出没有完成：' + ((e && (e.message || e.code)) || e)); }
 }
@@ -389,15 +393,15 @@ function drawChart() {
   for (let i = 0; i <= 4; i++) { const y = pad.t + i * (H - pad.t - pad.b) / 4; g.beginPath(); g.moveTo(pad.l, y); g.lineTo(W - pad.r, y); g.stroke();
     g.fillText((hi - i * (hi - lo) / 4).toFixed(2), 2, y + 6); g.fillText(((1 - i / 4) * 100).toFixed(0) + '%', W - pad.r + 4, y + 6); }
   g.strokeStyle = '#2f6df6'; g.lineWidth = 3; g.beginPath(); pts.forEach((p, i) => { const x = sx(p.s), y = syL(p.l); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
-  for (const v of T.valHist) { if (v.s < x0) continue; const x = sx(v.s); g.fillStyle = '#12a150'; g.beginPath(); g.arc(x, syA(v.top1), 6, 0, 7); g.fill(); g.fillStyle = '#f08a24'; g.beginPath(); g.arc(x, syA(v.top5), 6, 0, 7); g.fill(); }
+  for (const v of T.valHist) { if (v.s < x0) continue; const x = sx(v.s); if (v.raw1 != null) { g.fillStyle = ink; g.beginPath(); g.arc(x, syA(v.raw1), 3.5, 0, 7); g.fill(); } g.fillStyle = '#12a150'; g.beginPath(); g.arc(x, syA(v.top1), 6, 0, 7); g.fill(); g.fillStyle = '#f08a24'; g.beginPath(); g.arc(x, syA(v.top5), 6, 0, 7); g.fill(); }
   g.fillStyle = ink; g.fillText('步数 ' + x0 + ' → ' + x1, pad.l, H - 4);
 }
 
 // ---------- 启动 ----------
 async function main() {
   for (const k of ['gio_backend', 'gio_v13_speed', 'gio_v13_recovery', 'gio_load_cached']) { try { localStorage.removeItem(k); } catch (e) {} }   // v13/v14 的旧设置，已不再使用
-  for (const id of [...SETTING_IDS, 'imitAll']) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); });
-  const ui = lsGet('gio_ui'); if (ui && ui.ver !== VERSION) delete ui.preset;      // 新版本第一次打开：用新的默认模型
+  for (const id of SETTING_IDS) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); });
+  const ui = lsGet('gio_ui'); if (ui && !/^v1[6-9]$/.test(ui.ver || '')) delete ui.preset;      // 从 v15 或更早升级：用新的默认模型
   applySettings(ui);
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
   $('btnTrain').onclick = onTrain; $('btnResume').onclick = () => onResume(false); $('btnBench').onclick = onBench;
@@ -405,7 +409,7 @@ async function main() {
   $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => checkpoint(false); $('btnClear').onclick = onClear;
   showModelInfo(); drawChart();
   const ok = await initGPU();
-  log('版本 ' + VERSION + ' · 手写 WebGPU 训练引擎 · 新增规则特征模型 f32/f48/f64/f96' + (ok ? ' · GPU：' + (T.gpuInfo || '未知') : ''));
+  log('版本 ' + VERSION + ' · 手写 WebGPU 训练引擎 · 规则特征模型 · 平均权重验证' + (ok ? ' · GPU：' + (T.gpuInfo || '未知') : ''));
   envInfo(); await probeCkpt(); refreshButtons(); checkLastRun();
   window.__gio = { D, T, log };
   if (ok) await autoResumeIfNeeded();

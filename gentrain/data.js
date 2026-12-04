@@ -22,7 +22,9 @@ function writeMovable(g, p, sm, base, ww) {        // 己方且兵力 > 1 的格
 // 采样顺序与 v10–v14 完全一样（同样的随机数用法），所以固定种子的验证集和以前是同一套题。
 class Sampler {
   constructor(recs, o) { o = o || {}; this.recs = recs; this.p = o.pSample == null ? 0.3 : o.pSample; this.poolSize = o.poolSize || 64;
-    this.imitateAll = !!o.imitateAll; this.rng = mulberry32(o.seed == null ? 1 : o.seed); this.epochGames = 0;
+    // loserW：输家走法的策略权重（0 = 只学赢家，验证集固定为 0；1 = 输赢一样）。价值头总是用两边的局面
+    this.loserW = o.loserW != null ? Math.max(0, Math.min(1, +o.loserW || 0)) : (o.imitateAll ? 1 : 0);
+    this.rng = mulberry32(o.seed == null ? 1 : o.seed); this.epochGames = 0;
     this.feat = !!o.feat; this.nc = this.feat ? NCF : NC;      // feat：规则特征（42 通道）
     const crop = o.crop !== false, G = {};
     for (const R of recs) { const hb = crop ? bucketOf(R.h) : P, wb = crop ? bucketOf(R.w) : P, k = hb + 'x' + wb; (G[k] = G[k] || { crop: [hb, wb], recs: [], pool: [] }).recs.push(R); }
@@ -53,7 +55,7 @@ class Sampler {
           const xs = x.subarray(k * hw * NC, (k + 1) * hw * NC);
           if (feat) GIO.buildObsF(g, p, mem, hist, xs, true, ww); else GIO.buildObs(g, p, mem, xs, true, ww);
           const o = k * SMW; writeMovable(g, p, sm, o + 4, ww);
-          const win = (p === rp.R.winner), w = (win || self.imitateAll) ? 1 : 0;
+          const win = (p === rp.R.winner), w = win ? 1 : self.loserW;
           sm[o] = (r * ww + c) * 8 + (lab & 7); smf[o + 1] = w; smf[o + 2] = win ? 1 : -1; smf[o + 3] = g.H * W;
           wsum += w; k++; got = true;
         });
