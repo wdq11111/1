@@ -168,6 +168,11 @@ class FlatAdam {
     this.vars.forEach((v, i) => v.assign(tf.add(v, tf.reshape(parts[i], v.shape))));
     return gnorm;
   }
+  async exportState() { const [m, v] = await Promise.all([this.m.data(), this.v.data()]); return { m: new Float32Array(m), v: new Float32Array(v), t: this.t }; }
+  importState(s) {
+    if (!s || !s.m || s.m.length !== this.n || s.v.length !== this.n) throw new Error('Adam 状态大小不匹配');
+    tf.tidy(() => { this.m.assign(tf.tensor(s.m, [this.n])); this.v.assign(tf.tensor(s.v, [this.n])); }); this.t = s.t | 0;
+  }
   dispose() { this.m.dispose(); this.v.dispose(); }
 }
 // 训练器。o.grad: 'custom'（快速卷积梯度，默认）| 'builtin'（TF.js 自带梯度，同一个模型，留作后备）；o.legacy: 旧版实现（只用来对照测速）
@@ -240,6 +245,22 @@ function f32ToB64(f) { const u8 = new Uint8Array(f.buffer, f.byteOffset, f.byteL
   let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
 function b64ToF32(b) { let u8; if (typeof Buffer !== 'undefined') u8 = new Uint8Array(Buffer.from(b, 'base64')); else { const s = atob(b); u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); }
   return new Float32Array(u8.buffer, u8.byteOffset, u8.byteLength / 4); }
+// 快照：把权重和 Adam 状态读到普通内存（Float32Array）。GPU 出问题后可以靠它在新设备上原样恢复。
+async function snapshot(model, trainer) {
+  const ws = model.getWeights(), datas = await Promise.all(ws.map(w => w.data()));
+  const snap = { w: ws.map((w, i) => ({ shape: w.shape.slice(), data: new Float32Array(datas[i]) })), adam: null };
+  if (trainer && trainer.opt && trainer.opt.exportState) snap.adam = await trainer.opt.exportState();
+  return snap;
+}
+function restoreSnapshot(model, trainer, snap) {
+  const ws = model.getWeights(); if (snap.w.length !== ws.length) throw new Error('快照权重个数不匹配');
+  const ts = snap.w.map((w, i) => { if (JSON.stringify(w.shape) !== JSON.stringify(ws[i].shape)) throw new Error('快照第 ' + i + ' 个权重形状不匹配'); return tf.tensor(w.data, w.shape); });
+  model.setWeights(ts); ts.forEach(t => t.dispose());
+  if (snap.adam && trainer && trainer.opt && trainer.opt.importState) trainer.opt.importState(snap.adam);
+}
+function snapToJson(snap, cfg, meta) {   // 和 exportWeights 同一种格式，但不碰 GPU
+  return JSON.stringify({ format: 'gio-imitation-v1', cfg: Object.assign({}, cfg, { arch: ARCH }), meta: meta || {}, input: { P, NC }, weights: snap.w.map(w => ({ shape: w.shape, data: f32ToB64(w.data) })) });
+}
 async function exportWeights(model, cfg, meta) {
   const ws = model.getWeights(), arr = [];
   for (const w of ws) arr.push({ shape: w.shape, data: f32ToB64(await w.data()) });
@@ -252,6 +273,6 @@ function importWeights(model, json) {
   model.setWeights(ts); ts.forEach(t => t.dispose()); return o;
 }
 
-const GM = { PRESETS, ARCH, BUCKETS, bucketOf, forward, predictLogits, FlatAdam, makeTrainer, setIm2colMax, filterGrad3, lossFrom, lossParts, mulberry32, hashStr, splitByGame, buildModel, paramCount, Sampler, toTensors, trainStep, evaluate, makeValSet, playVsRandom, exportWeights, importWeights };
+const GM = { PRESETS, ARCH, BUCKETS, bucketOf, forward, predictLogits, FlatAdam, makeTrainer, setIm2colMax, filterGrad3, lossFrom, lossParts, mulberry32, hashStr, splitByGame, buildModel, paramCount, Sampler, toTensors, trainStep, evaluate, makeValSet, playVsRandom, exportWeights, importWeights, snapshot, restoreSnapshot, snapToJson };
 if (typeof module !== 'undefined' && module.exports) module.exports = GM; else root.GM = GM;
 })(typeof self !== 'undefined' ? self : this);

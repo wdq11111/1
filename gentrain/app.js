@@ -6,9 +6,59 @@ const D = { all: [], train: [], val: [], trainMoves: 0, valSet: null };
 const T = { model: null, cfg: null, trainer: null, step: 0, samples: 0, total: 30000, running: false, hist: [], ema: null, valHist: [], busy: false, spsEma: 0 };
 let wakeLock = null;
 
+// ---------- 崩溃诊断 / 自动恢复 ----------
+const SNAP_EVERY = 250;          // 每 250 步把权重 + Adam 状态读到普通内存（崩了就回到这里）
+const POOL_CAP_MB = 640;         // WebGPU 缓冲池超过这个大小就把空闲缓冲释放掉（防止显存越攒越多）
+const mb = (x) => x == null ? '?' : (x / 1048576).toFixed(0) + 'MB';
+const dbg = [];                  // 最近几次心跳；崩溃时一起打印
+function gpuState() {
+  let m = {}; try { m = tf.memory(); } catch (e) {}
+  return 'step ' + T.step + ' | 张量 ' + m.numTensors + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
+}
+function heartbeat() { const s = gpuState(); dbg.push(s); if (dbg.length > 8) dbg.shift(); try { localStorage.setItem('gio_hb', JSON.stringify({ run: 1, at: Date.now(), s })); } catch (e) {} }
+function heartbeatEnd() { try { const o = JSON.parse(localStorage.getItem('gio_hb') || 'null'); if (o) { o.run = 0; localStorage.setItem('gio_hb', JSON.stringify(o)); } } catch (e) {} }
+function checkLastRun() {
+  try { const o = JSON.parse(localStorage.getItem('gio_hb') || 'null');
+    if (o && o.run === 1) log('⚠ 上次训练没有正常结束（' + new Date(o.at).toLocaleTimeString('zh-CN', { hour12: false }) + ' 的最后记录：' + o.s + '）。可能是页面被系统回收了；进度在“从存档恢复”里。'); } catch (e) {}
+}
+let devGen = 0;
+function watchDevice() {          // 记录 GPU 设备丢失 / 未捕获错误（真正的崩溃原因多半在这里）
+  const gen = ++devGen; if (tf.getBackend() !== 'webgpu') return;
+  try { const dev = tf.backend().device; let nErr = 0;
+    dev.lost.then(info => { if (gen !== devGen) return; T.gpuLost = true; log('⚠ GPU 设备丢失：' + (info.reason || '?') + (info.message ? '（' + info.message + '）' : '') + ' | ' + gpuState()); });
+    dev.addEventListener('uncapturederror', ev => { if (gen !== devGen) return; if (nErr++ < 3) log('⚠ GPU 报错：' + ((ev.error && ev.error.message) || ev.error) + ' | ' + gpuState()); });
+  } catch (e) { log('（没法监听 GPU 设备事件：' + (e.message || e) + '）'); }
+}
+function trimGpuPool(capMB) {     // 把 WebGPU 缓冲池里“空闲”的缓冲销毁掉（不碰正在用的）；返回释放的字节数
+  if (tf.getBackend() !== 'webgpu') return 0;
+  try { const bm = tf.backend().bufferManager; if (!bm || !bm.freeBuffers || bm.numBytesAllocated < capMB * 1048576) return 0;
+    let freed = 0; bm.freeBuffers.forEach(arr => { arr.forEach(b => { freed += b.size; try { b.destroy(); } catch (e) {} }); arr.length = 0; });
+    bm.numFreeBuffers = 0; bm.numBytesAllocated -= freed; return freed; } catch (e) { return 0; }
+}
+async function takeSnap() {
+  const s = await GM.snapshot(T.model, T.trainer);
+  T.snap = Object.assign(s, { step: T.step, samples: T.samples, ema: T.ema, cfg: T.cfg, hist: T.hist.slice(-600), valHist: T.valHist.slice() }); return T.snap;
+}
+async function recoverGpu() {     // 丢掉旧 GPU 状态 → 重建后端 → 用内存快照还原模型和 Adam
+  const snap = T.snap; devGen++;
+  try { if (T.trainer) T.trainer.dispose(); } catch (e) {} try { if (T.model) T.model.dispose(); } catch (e) {} T.trainer = null; T.model = null;
+  if (D.valSet) { try { D.valSet.forEach(b => Object.values(b.tensors).forEach(x => { try { x.dispose(); } catch (e) {} })); } catch (e) {} D.valSet = null; }
+  const name = tf.getBackend();
+  if (name !== 'cpu') {
+    const eng = tf.engine(), ent = eng.registryFactory[name];
+    try { tf.removeBackend(name); } catch (e) { try { delete eng.registry[name]; if (eng.backendName === name) { eng.backendName = null; eng.backendInstance = null; } } catch (e2) {} }
+    if (!(name in eng.registryFactory)) tf.registerBackend(name, ent.factory, ent.priority);
+    await sleep(600); const ok = await tf.setBackend(name); await tf.ready(); if (!ok || tf.getBackend() !== name) throw new Error('重新初始化 ' + name + ' 后端失败');
+  }
+  const zt = tf.add(tf.tensor1d([1, 2, 3]), 1), z = await zt.data(); zt.dispose(); if (z[2] !== 4) throw new Error('新 GPU 自检没通过');
+  T.model = GM.buildModel(snap.cfg); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); GM.restoreSnapshot(T.model, T.trainer, snap);
+  T.step = snap.step; T.samples = snap.samples; T.ema = snap.ema; T.hist = snap.hist.slice(); T.valHist = snap.valHist.slice(); T.gpuLost = false;
+}
+
 function log(s) { const el = $('log'); const t = new Date().toLocaleTimeString('zh-CN', { hour12: false }); el.value += '[' + t + '] ' + s + '\n'; el.scrollTop = el.scrollHeight; }
 const fmt = (x, d) => (x == null || !isFinite(x)) ? '–' : x.toFixed(d == null ? 3 : d);
 const sleep0 = () => new Promise(r => setTimeout(r, 0));
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const _mc = new MessageChannel(), _mq = []; _mc.port1.onmessage = () => { const f = _mq.shift(); if (f) f(); };
 const yieldNow = () => new Promise(r => { _mq.push(r); _mc.port2.postMessage(0); });   // 让出主线程，但不像 setTimeout 那样被限流到 4ms
 function setBusy(b) { T.busy = b; refreshButtons(); }
@@ -69,7 +119,7 @@ async function onDataFile(ev) {
 // ---------- 模型 ----------
 function newModel(cfg) {
   if (T.model) { T.model.dispose(); T.model = null; } if (T.trainer) { try { T.trainer.dispose(); } catch (e) {} T.trainer = null; }
-  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH }); T.model = GM.buildModel(cfg); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null;
+  T.cfg = Object.assign({}, cfg, { arch: GM.ARCH }); T.model = GM.buildModel(cfg); T.trainer = GM.makeTrainer(T.model, { grad: gradKind() }); T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.snap = null;
   log('新建模型 C=' + cfg.C + ' N=' + cfg.N + '，参数 ' + (GM.paramCount(T.model) / 1e3).toFixed(0) + 'k');
 }
 function gradKind() { return $('grad').value; }
@@ -111,26 +161,46 @@ async function trainLoop() {
   if (T.running) return; T.running = true; refreshButtons(); await startWake();
   const bs = parseInt($('bs').value) || 64, base = parseFloat($('lr').value) || 1e-3; T.total = parseInt($('total').value) || 30000; const valEvery = Math.max(10, parseInt($('valEvery').value) || 500);
   ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff), crop: true });
-  const valSet = ensureValSet(); log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.step ? '（从第 ' + T.step + ' 步继续，Adam 动量已重置）' : ''));
-  let tPrev = performance.now(), sPrev = T.step, lastCk = T.step;
-  try {
-    while (T.running && T.step < T.total) {
-      const t = GM.toTensors(S.nextBatch(bs)), r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0);
-      T.step++; T.samples += bs; Object.values(t).forEach(x => x.dispose());
+  let valSet = ensureValSet(); const hadAdam = T.step > 0 && T.trainer.opt && T.trainer.opt.t > 0;
+  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
+  let tPrev = performance.now(), sPrev = T.step, lastCk = T.step, lastSnap = T.step, consec = 0, recovered = 0, restoredAt = -1;
+  T.t0 = performance.now(); T.trims = 0; T.snap = null; dbg.length = 0; watchDevice();
+  // 出错时：打印崩溃前的记录 → 重建 GPU → 回到最近的内存快照 → 接着跑
+  const handleCrash = async (e) => {
+    log('✖ 训练出错：' + ((e && e.message) || e)); console.error(e);
+    if (dbg.length) log('崩溃前最后几次记录：\n  ' + dbg.slice(-4).join('\n  ')); log('崩溃时：' + gpuState() + (T.gpuLost ? ' | GPU 设备已丢失' : ''));
+    if (!T.running) return false;
+    if (!T.snap) { log('没有可用的内存快照，没法自动恢复。'); return false; }
+    consec = T.snap.step > restoredAt ? 1 : consec + 1; if (consec > 3) { log('连续 3 次恢复后都没能往前走，已停止（进度已存）。'); return false; }
+    recovered++; log('⟳ 自动恢复（第 ' + recovered + ' 次）：重建 GPU，回到第 ' + T.snap.step + ' 步 …');
+    try { await sleep(800 * consec); await recoverGpu(); } catch (e2) { log('✖ 恢复失败：' + ((e2 && e2.message) || e2)); return false; }
+    restoredAt = T.step; valSet = ensureValSet(); lastCk = T.step; lastSnap = T.step; tPrev = performance.now(); sPrev = T.step; watchDevice();
+    log('✔ 已恢复，从第 ' + T.step + ' 步继续（权重和 Adam 动量都已还原）'); return true;
+  };
+  while (T.running && T.step < T.total) {
+    try {
+      if (!T.snap) { await takeSnap(); heartbeat(); }
+      const t = GM.toTensors(S.nextBatch(bs)); T.lastShape = t.x.shape.join('×'); let r;
+      try { r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0); } finally { Object.values(t).forEach(x => x.dispose()); }
+      T.step++; T.samples += bs;
       if (T.step % 10 === 0) {
         const p = (await r.pol.data())[0], g = (await r.gnorm.data())[0]; Object.values(r).forEach(x => x.dispose());
         if (!isFinite(p) || !isFinite(g)) { log('✖ 损失出现 NaN/Inf，已停止。建议降低学习率或换 WebGL 后端重试。'); T.running = false; break; }
+        const fr = trimGpuPool(POOL_CAP_MB); if (fr) T.trims++;
         T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05; T.hist.push({ s: T.step, l: T.ema });
         const now = performance.now(), sps = (T.step - sPrev) * bs / ((now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step;
-        refreshStats(); if (T.step % 50 === 0) drawChart();
+        refreshStats(); if (T.step % 50 === 0) { drawChart(); heartbeat(); }
         if (T.step % valEvery === 0 && valSet) { const ev = await GM.evaluate(T.model, valSet); T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
-          log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 训练损失 ' + fmt(T.ema)); refreshStats(); drawChart(); }
-        if (T.step - lastCk >= 1000) { lastCk = T.step; await saveCkpt(true); }
+          let gm = {}; try { gm = tf.memory(); } catch (e) {}
+          log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 训练损失 ' + fmt(T.ema) + (gm.numBytesAllocatedInGPU != null ? ' | GPU 已分配 ' + mb(gm.numBytesAllocatedInGPU) : '')); refreshStats(); drawChart(); }
+        if (T.step - lastCk >= 1000) { lastCk = T.step; lastSnap = T.step; await saveCkpt(true); }          // 存档里同时有权重和 Adam
+        else if (T.step - lastSnap >= SNAP_EVERY) { lastSnap = T.step; await takeSnap(); }
         await yieldNow();
       } else { Object.values(r).forEach(x => x.dispose()); await yieldNow(); }
-    }
-  } catch (e) { log('✖ 训练出错：' + (e && e.message || e)); console.error(e); }
-  T.running = false; stopWake(); drawChart(); refreshStats(); await saveCkpt(true); log(T.step >= T.total ? '训练完成' : '已停止（第 ' + T.step + ' 步）'); refreshButtons();
+    } catch (e) { if (!(await handleCrash(e))) break; }
+  }
+  T.running = false; stopWake(); heartbeatEnd(); if (!T.model && T.snap) { T.step = T.snap.step; T.samples = T.snap.samples; }
+  drawChart(); refreshStats(); await saveCkpt(true); log(T.step >= T.total ? '训练完成' : '已停止（第 ' + T.step + ' 步）'); refreshButtons();
 }
 function onTrain() { if (!T.model || T.cfg.name !== $('preset').value || T.fresh !== false || T.step >= (parseInt($('total').value) || 30000)) { newModel(currentCfg()); } T.fresh = false; trainLoop(); }
 
@@ -267,11 +337,14 @@ function idb() { return new Promise((res, rej) => { const q = indexedDB.open('gi
 async function idbGet(k) { const db = await idb(); return new Promise((res, rej) => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 async function idbPut(k, v) { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
 async function idbDel(k) { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
-async function saveCkpt(quiet) {
-  if (!T.model) return;
-  try { const json = await GM.exportWeights(T.model, T.cfg, { step: T.step, samples: T.samples });
-    await idbPut('ckpt', { json, step: T.step, samples: T.samples, cfg: T.cfg, hist: T.hist.slice(-600), valHist: T.valHist, at: Date.now() }); T.hasCkpt = true;
-    $('ckInfo').textContent = '本机存档：第 ' + T.step + ' 步（' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '）'; if (!quiet) log('已存到本机浏览器'); }
+async function saveCkpt(quiet, useCached) {
+  if (!T.model && !T.snap) return;
+  try {
+    let snap = null;
+    if (T.model && !useCached) { try { snap = await takeSnap(); } catch (e) { if (T.snap) log('（这次没能从 GPU 读权重，改存上一个内存快照：第 ' + T.snap.step + ' 步）'); else throw e; } }
+    snap = snap || T.snap;
+    await idbPut('ckpt', { json: GM.snapToJson(snap, snap.cfg, { step: snap.step, samples: snap.samples }), adam: snap.adam, step: snap.step, samples: snap.samples, cfg: snap.cfg, hist: snap.hist, valHist: snap.valHist, at: Date.now() }); T.hasCkpt = true;
+    $('ckInfo').textContent = '本机存档：第 ' + snap.step + ' 步（' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '）'; if (!quiet) log('已存到本机浏览器（第 ' + snap.step + ' 步）'); }
   catch (e) { $('ckInfo').textContent = '本机存档不可用：' + (e.message || e); if (!quiet) log('存档失败：' + (e.message || e)); }
   refreshButtons();
 }
@@ -281,8 +354,10 @@ async function probeCkpt() {
   refreshButtons();
 }
 async function onResume() {
-  try { const c = await idbGet('ckpt'); if (!c) return; newModel(c.cfg); GM.importWeights(T.model, c.json); archNote(c.cfg); T.step = c.step; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.fresh = false;
-    if (T.hist.length) T.ema = T.hist[T.hist.length - 1].l; $('preset').value = c.cfg.name in GM.PRESETS ? c.cfg.name : $('preset').value; log('已从存档恢复到第 ' + T.step + ' 步'); drawChart(); refreshStats(); refreshButtons(); trainLoop(); }
+  try { const c = await idbGet('ckpt'); if (!c) return; newModel(c.cfg); GM.importWeights(T.model, c.json); archNote(c.cfg); let adamOk = false;
+    if (c.adam && T.trainer.opt && T.trainer.opt.importState) { try { T.trainer.opt.importState(c.adam); adamOk = true; } catch (e) { log('Adam 动量没能恢复：' + (e.message || e)); } }
+    T.step = c.step; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.fresh = false;
+    if (T.hist.length) T.ema = T.hist[T.hist.length - 1].l; $('preset').value = c.cfg.name in GM.PRESETS ? c.cfg.name : $('preset').value; log('已从存档恢复到第 ' + T.step + ' 步' + (adamOk ? '（含 Adam 动量）' : '（旧存档没有 Adam 动量）')); drawChart(); refreshStats(); refreshButtons(); trainLoop(); }
   catch (e) { log('✖ 恢复失败：' + (e.message || e)); }
 }
 async function saveFile(name, text) {
@@ -309,14 +384,14 @@ async function onClear() { const b = $('btnClear'); if (!clearArmed) { clearArme
 // ---------- 启动 ----------
 async function main() {
   $('dataFile').addEventListener('change', onDataFile); $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.running = false; };
-  $('btnResume').onclick = onResume; $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => saveCkpt(false); $('btnClear').onclick = onClear;
+  $('btnResume').onclick = onResume; $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => saveCkpt(false, T.running); $('btnClear').onclick = onClear;
   const b = await initBackend();
   if (b === 'cpu') {
     $('grad').querySelector('[value=cpu]').disabled = false;
     $('grad').value = 'cpu';
   }
   const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
-  log('后端：' + b); envInfo(); drawChart(); await probeCkpt(); refreshButtons();
+  log('后端：' + b); envInfo(); drawChart(); await probeCkpt(); checkLastRun(); refreshButtons();
   window.__gio = { D, T, log };      // 方便调试
 }
 main().catch(e => { log('✖ 启动失败：' + (e && e.message || e)); console.error(e); });
