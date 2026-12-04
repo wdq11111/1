@@ -14,7 +14,7 @@ function gpuState() {
   let m = {}, peak = {}; try { m = tf.memory(); peak = (tf.getBackend() === 'webgpu' && tf.backend().bufferManager.gioBudget) || {}; } catch (e) {}
   return (T.cfg ? T.cfg.name + ' ' : '') + 'step ' + T.step + ' | ' + tf.getBackend() + ' | 张量 ' + m.numTensors + ' | 张量字节 ' + mb(m.numBytes) + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 峰值在用 ' + mb(peak.peakUsed) + ' / 已分配 ' + mb(peak.peakAllocated) + ' | 拒绝分配 ' + (peak.denied || 0) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
 }
-const VERSION = 'v11';
+const VERSION = 'v12';
 function hbLoad() { try { return JSON.parse(localStorage.getItem('gio_hb') || 'null'); } catch (e) { return null; } }
 function heartbeat(tag) {          // 心跳写进 localStorage：页面被系统直接杀掉时，刷新后还能看到最后的显存记录
   const st = (tag ? tag + ' | ' : '') + gpuState(); dbg.push(st); if (dbg.length > 8) dbg.shift();
@@ -564,19 +564,25 @@ function prepareRecovery() {
   const a = autoGet(), hb = hbLoad(); if (!a || !a.on) return;
   const old = a.v9 !== 1;
   if (old) { a.tries=0; a.restarts=0; a.safeMode='auto'; a.forceAutoGrad=true; }
+  else if (a.cleanExit && Date.now() - a.cleanExit < 30 * 60 * 1000 && a.failedVersion !== VERSION) {
+    // 用户自己刷新/关闭页面（浏览器发出了 pagehide）：不是崩溃，不降档，按原设置续跑
+    a.tries = 0; a.safeMode = null; a.why = (a.why ? a.why + ' | ' : '') + '上次是手动刷新/关闭页面，按原设置继续';
+  }
   else if (hb && hb.run === 1 || a.failedVersion === VERSION) {
-    const previous = a.settings && a.settings.memMode || 'auto', name = a.settings && a.settings.preset;
-    let current = previous === 'auto' ? (name === 'large' ? 'fixed2' : name === 'medium' ? 'fixed4' : 'fixed8') : previous; if (name==='large' && ['fast','fixed8','fixed16'].includes(current)) current='fixed2'; if(name==='medium' && current==='fast') current='fixed4';
-    const next = {fast:'fixed4',fixed16:'fixed4',fixed8:'fixed4',fixed4:'fixed2',fixed2:'fixed1',fixed1:'fixed1'}[current] || 'fixed2';
+    const previous = a.settings && a.settings.memMode || 'auto', name = a.settings && a.settings.preset, small = name !== 'medium' && name !== 'large';
+    let current = previous === 'auto' ? (name === 'large' ? 'fixed2' : name === 'medium' ? 'fixed4' : 'turbo') : previous; if (name==='large' && ['fast','fixed8','fixed16'].includes(current)) current='fixed2'; if(name==='medium' && current==='fast') current='fixed4';
+    const next = (small ? {turbo:'fast',fast:'fixed8',fixed16:'fixed8',fixed8:'fixed4',fixed4:'fixed2',fixed2:'fixed1',fixed1:'fixed1'} : {fast:'fixed4',fixed16:'fixed4',fixed8:'fixed4',fixed4:'fixed2',fixed2:'fixed1',fixed1:'fixed1'})[current] || 'fixed2';
+    a.why = (a.why ? a.why + ' | ' : '') + '因为上次异常中断，显存模式自动降为“' + ((PLANS[next] && PLANS[next].name) || next) + '”。如果其实是你自己刷新的，停止后把显存模式改回“自动”再点“从存档继续”';
     a.safeMode = next; a.forceAutoGrad=true;
     if (current === 'fixed1' && localStorage.getItem('gio_backend') !== 'webgl' && a.failedBackend !== 'webgl') { localStorage.setItem('gio_backend','webgl'); a.why = (a.why||'') + ' | 已改用 WebGL（从同一存档恢复）'; }
   }
-  a.v9=1; if(a.safeMode) { a.settings = Object.assign({},a.settings,{memMode:a.safeMode,grad:'auto'}); } autoSet(a);
+  delete a.cleanExit; a.v9=1; if(a.safeMode) { a.settings = Object.assign({},a.settings,{memMode:a.safeMode,grad:'auto'}); } autoSet(a);
 }
 async function main() {
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e=>log('缓存读取失败：'+e.message));
   $('btnBench').onclick = onBench; $('btnTrain').onclick = onTrain; $('btnStop').onclick = () => { T.stopRequested = true; T.running = false; T.finishing = true; autoOff(); refreshButtons(); log('正在完成当前逻辑批，随后存档停止…'); };
   $('btnResume').onclick = () => onResume(false); $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => saveCkpt(false, false); $('btnClear').onclick = onClear;
+  if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { try { if (T.running || T.finishing) { const a = autoGet(); if (a && a.on) { a.cleanExit = Date.now(); autoSet(a); } } } catch (e) {} });
   prepareRecovery();
   const b = await initBackend();
   $('backendMode').value = b; $('backendMode').onchange = () => { autoOff(); localStorage.setItem('gio_backend',$('backendMode').value); localStorage.setItem('gio_load_cached','1'); location.reload(); };
