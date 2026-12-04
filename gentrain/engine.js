@@ -53,13 +53,14 @@ function initWeights(cfg, seed) {
 function memEstimate(cfg, B) {
   const C = cfg.C, N = cfg.N, ng = (cfg.gp || []).length, M = B * P * P, n = paramCount(cfg);
   const acts = (2 + 2 * N + ng + 2) * M * C, k = 9 * C + 1;
-  return 4 * (acts + M * (inC(cfg) + 1 + 9) + 2 * M * 8 + NCH * Math.max(k, 9 * inC(cfg) + 1) * C + 4 * n + B * (SMW + 8 * C + 200));
+  return 4 * (acts + M * (inC(cfg) + 1 + 9) + 2 * M * 8 + NCH * Math.max(k, 9 * inC(cfg) + 1) * C + 6 * n + B * (SMW + 8 * C + 200));
 }
 
 // ---------- WGSL ----------
 const HDR = `struct Dims { B: u32, hh: u32, ww: u32, hw: u32, M: u32, nch: u32, mc: u32, eoff: u32, denom: f32, invB: f32, x0: u32, x1: u32 };
 struct Lay { w: u32, b: u32, w2: u32, b2: u32 };
 struct AU { lr: f32, c1: f32, c2: f32, clip: f32, b1: f32, b2: f32, eps: f32, n: u32 };
+struct EU { a: f32, n: u32, z0: u32, z1: u32 };
 `;
 function declare(decls) {
   return decls.map(([name, kind, type], i) => kind === 'u'
@@ -371,6 +372,13 @@ ${GRID}
     M1[i] = m; M2[i] = v; W[i] = W[i] - A.lr * A.c1 * m / (sqrt(v * A.c2) + A.eps);
   }
 }`;
+// 权重滑动平均（EMA）：WE += a·(W − WE)。验证、对局、导出都用平均权重，比当前权重稳、准（学习率还高时差得最明显）
+const K_EMA = HDR + declare([['E', 'u', 'EU'], ['GN', 'r'], ['W', 'r'], ['WE', 'rw']]) + `
+${GRID}
+  if (GN[1] != 0.0) { return; }
+  for (var i = gid.x; i < E.n; i = i + nw.x * 256u) { WE[i] = WE[i] + E.a * (W[i] - WE[i]); }
+}`;
+const EMA_DECAY = 0.999;
 
 // ---------- 设备 ----------
 async function createDevice() {
@@ -419,7 +427,8 @@ class Engine {
     const dev = this.dev, { net } = this.lay, C = net.C, B = this.Bcap, M = B * P * P, S = 4;
     // 参数 / 梯度 / Adam
     this.W = this._buf(this.n * S); this.G = this._buf(this.n * S); this.M1 = this._buf(this.n * S); this.M2 = this._buf(this.n * S);
-    this.bD = this._uni(48); this.bA = this._uni(32);
+    this.WE = this._buf(this.n * S); this.WT = this._buf(this.n * S);
+    this.bD = this._uni(48); this.bA = this._uni(32); this.bE = this._uni(16);
     const act = () => this._buf(M * C * S);
     this.XC = this._buf(M * this.nc * S); this.SM = this._buf(B * SMW * S); this.MK = this._buf(M * S); this.NB = this._buf(M * 9 * S);
     this.h0 = act();
@@ -502,6 +511,7 @@ class Engine {
     await op(T, K_SSQ(this.n), [this.G, this.SP], () => [NCH]);
     await op(T, K_FIN, [this.bD, this.SP, this.PA, this.GN, this.MET], () => [1]);
     await op(T, K_ADAM, [this.bA, this.GN, this.G, this.W, this.M1, this.M2], () => [Math.min(ceil(this.n, 256), 4096)]);
+    await op(T, K_EMA, [this.bE, this.GN, this.W, this.WE], () => [Math.min(ceil(this.n, 256), 4096)]);
     this.ops = { fwd: F, train: F.concat(T), eval: F.concat(E) };
   }
   // ----- 参数 -----
@@ -513,7 +523,15 @@ class Engine {
       ts.forEach((t, i) => { const a = flatOrList[i]; if (a.length !== t.size) throw Error('第 ' + i + ' 个权重大小不匹配'); flat.set(a, t.off); });
     }
     if (flat.length !== this.n) throw Error('参数个数不匹配');
-    this.dev.queue.writeBuffer(this.W, 0, flat);
+    this.dev.queue.writeBuffer(this.W, 0, flat); this.dev.queue.writeBuffer(this.WE, 0, flat);     // 平均权重从当前权重开始
+  }
+  setEma(flat) { if (!flat || flat.length !== this.n) throw Error('平均权重大小不匹配'); this.dev.queue.writeBuffer(this.WE, 0, Float32Array.from(flat)); }
+  // 在 fn 运行期间用平均权重替换当前权重（GPU 上拷贝，命令按顺序执行，不影响训练状态）
+  async withEma(fn) {
+    const nb = this.n * 4; let enc = this.dev.createCommandEncoder();
+    enc.copyBufferToBuffer(this.W, 0, this.WT, 0, nb); enc.copyBufferToBuffer(this.WE, 0, this.W, 0, nb); this.dev.queue.submit([enc.finish()]);
+    try { return await fn(); }
+    finally { enc = this.dev.createCommandEncoder(); enc.copyBufferToBuffer(this.WT, 0, this.W, 0, nb); this.dev.queue.submit([enc.finish()]); }
   }
   resetAdam() { const z = new Float32Array(this.n); this.dev.queue.writeBuffer(this.M1, 0, z); this.dev.queue.writeBuffer(this.M2, 0, z); this.t = 0; }
   setAdam(s) {
@@ -528,9 +546,10 @@ class Engine {
     try { await st.mapAsync(GPUMapMode.READ); const out = new Float32Array(st.getMappedRange().slice(0, total * 4)); st.unmap(); return out; }
     finally { st.destroy(); }
   }
-  async snapshot() {     // 权重（按层切开）+ Adam
-    const n = this.n, a = await this._read([[this.W, 0, n], [this.M1, 0, n], [this.M2, 0, n]]);
-    return { w: this.lay.tensors.map(t => ({ shape: t.shape.slice(), data: a.slice(t.off, t.off + t.size) })), adam: { m: a.slice(n, 2 * n), v: a.slice(2 * n, 3 * n), t: this.t } };
+  async snapshot() {     // 权重（按层切开）+ Adam + 平均权重（ema：整块；emaW：按层切开，导出用）
+    const n = this.n, a = await this._read([[this.W, 0, n], [this.M1, 0, n], [this.M2, 0, n], [this.WE, 0, n]]);
+    const split = (o) => this.lay.tensors.map(t => ({ shape: t.shape.slice(), data: a.slice(o + t.off, o + t.off + t.size) }));
+    return { w: split(0), adam: { m: a.slice(n, 2 * n), v: a.slice(2 * n, 3 * n), t: this.t }, ema: a.slice(3 * n, 4 * n), emaW: split(3 * n) };
   }
   // ----- 运行 -----
   _dims(batch, eoff) {
@@ -557,6 +576,8 @@ class Engine {
     this.t++; const b1 = 0.9, b2 = 0.999, au = new ArrayBuffer(32), f = new Float32Array(au);
     f.set([lr, 1 / (1 - Math.pow(b1, this.t)), 1 / (1 - Math.pow(b2, this.t)), clip == null ? 1 : clip, b1, b2, 1e-7]); new Uint32Array(au)[7] = this.n;
     this.dev.queue.writeBuffer(this.bA, 0, au);
+    const dec = Math.min(EMA_DECAY, (1 + this.t) / (10 + this.t)), eu = new ArrayBuffer(16); new Float32Array(eu)[0] = 1 - dec; new Uint32Array(eu)[1] = this.n;
+    this.dev.queue.writeBuffer(this.bE, 0, eu);
     this._run(this.ops.train, d);
   }
   // 读回自上次以来的平均损失。流水线：返回的是“上一次”调用排队的读数，GPU 不会因此空等。
@@ -601,6 +622,6 @@ class Engine {
   destroy() { this.dead = true; for (const b of this.buffers) { try { b.destroy(); } catch (e) {} } this.buffers = []; this.bytes = 0; }
 }
 
-const GEngine = { P, NC, NCF, inC, SMW, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
+const GEngine = { P, NC, NCF, inC, SMW, EMA_DECAY, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
 if (typeof module !== 'undefined' && module.exports) module.exports = GEngine; else root.GEngine = GEngine;
 })(typeof self !== 'undefined' ? self : this);
