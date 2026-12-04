@@ -13,13 +13,20 @@ const mb = (x) => x == null ? '?' : (x / 1048576).toFixed(0) + 'MB';
 const dbg = [];                  // 最近几次心跳；崩溃时一起打印
 function gpuState() {
   let m = {}; try { m = tf.memory(); } catch (e) {}
-  return 'step ' + T.step + ' | 张量 ' + m.numTensors + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
+  return (T.cfg ? T.cfg.name + ' ' : '') + 'step ' + T.step + ' | 张量 ' + m.numTensors + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
 }
-function heartbeat() { const s = gpuState(); dbg.push(s); if (dbg.length > 8) dbg.shift(); try { localStorage.setItem('gio_hb', JSON.stringify({ run: 1, at: Date.now(), s })); } catch (e) {} }
-function heartbeatEnd() { try { const o = JSON.parse(localStorage.getItem('gio_hb') || 'null'); if (o) { o.run = 0; localStorage.setItem('gio_hb', JSON.stringify(o)); } } catch (e) {} }
+const VERSION = 'v8';
+function hbLoad() { try { return JSON.parse(localStorage.getItem('gio_hb') || 'null'); } catch (e) { return null; } }
+function heartbeat(tag) {          // 心跳写进 localStorage：页面被系统直接杀掉时，刷新后还能看到最后的显存记录
+  const st = (tag ? tag + ' | ' : '') + gpuState(); dbg.push(st); if (dbg.length > 8) dbg.shift();
+  try { const o = hbLoad() || {}; const list = (o.run === 1 && o.list) ? o.list : []; list.push(new Date().toLocaleTimeString('zh-CN', { hour12: false }) + ' ' + st); while (list.length > 12) list.shift();
+    localStorage.setItem('gio_hb', JSON.stringify({ run: 1, at: Date.now(), list, s: st, ver: VERSION })); } catch (e) {}
+}
+function heartbeatStart() { try { localStorage.setItem('gio_hb', JSON.stringify({ run: 1, at: Date.now(), list: [], ver: VERSION })); } catch (e) {} }
+function heartbeatEnd() { try { const o = hbLoad(); if (o) { o.run = 0; localStorage.setItem('gio_hb', JSON.stringify(o)); } } catch (e) {} }
 function checkLastRun() {
-  try { const o = JSON.parse(localStorage.getItem('gio_hb') || 'null');
-    if (o && o.run === 1) log('⚠ 上次训练没有正常结束（' + new Date(o.at).toLocaleTimeString('zh-CN', { hour12: false }) + ' 的最后记录：' + o.s + '）。可能是页面被系统回收了；进度在“从存档恢复”里。'); } catch (e) {}
+  const o = hbLoad(); if (!o || o.run !== 1) return;
+  log('⚠ 上次训练意外中断（页面被系统直接关掉了，没来得及报错）。版本 ' + (o.ver || '?') + '，最后的记录：\n  ' + ((o.list && o.list.length) ? o.list.slice(-8).join('\n  ') : (o.s || '（没有记录）')));
 }
 let devGen = 0;
 function watchDevice() {          // 记录 GPU 设备丢失 / 未捕获错误（真正的崩溃原因多半在这里）
@@ -36,6 +43,9 @@ function trimGpuPool(capMB) {     // 把 WebGPU 缓冲池里“空闲”的缓�
     let freed = 0; bm.freeBuffers.forEach(arr => { arr.forEach(b => { freed += b.size; try { b.destroy(); } catch (e) {} }); arr.length = 0; });
     bm.numFreeBuffers = 0; bm.numBytesAllocated -= freed; return freed; } catch (e) { return 0; }
 }
+const GUARD_MB = 1200;            // 显存护栏（之前 medium 在 2473MB 时被杀，small 在 713MB 时没事）
+function gpuAlloc() { try { return tf.getBackend() === 'webgpu' ? tf.backend().bufferManager.numBytesAllocated : 0; } catch (e) { return 0; } }
+function gpuUsed() { try { return tf.getBackend() === 'webgpu' ? tf.backend().bufferManager.numBytesUsed : 0; } catch (e) { return 0; } }
 async function takeSnap() {
   const s = await GM.snapshot(T.model, T.trainer);
   T.snap = Object.assign(s, { step: T.step, samples: T.samples, ema: T.ema, cfg: T.cfg, hist: T.hist.slice(-600), valHist: T.valHist.slice() }); return T.snap;
@@ -131,7 +141,10 @@ function newModel(cfg) {
 function gradKind() { return $('grad').value; }
 // 显存方案。比 small 大的模型：只用一种地图尺寸（26×26），显存需求固定、缓存不会越攒越多；每 16 个样本算一份梯度再相加（结果等价）。
 // small 及以下：沿用已在 iPad 上跑通的方案（9 种裁剪尺寸，更快）。
-function memPlan(cfg) { const big = !!cfg && cfg.C * cfg.N > 192; return big ? { big, crop: false, micro: 16, valBs: 16, cap: 1024 } : { big, crop: true, micro: 0, valBs: 128, cap: 640 }; }
+const PLANS = { fast: { name: '快速（9 种裁剪尺寸）', big: false, crop: true, micro: 0, valBs: 128, cap: 640 },
+  fixed16: { name: '省显存（固定 26×26，16 个一份）', big: true, crop: false, micro: 16, valBs: 16, cap: 1024 },
+  fixed8: { name: '极省（固定 26×26，8 个一份）', big: true, crop: false, micro: 8, valBs: 8, cap: 1024 } };
+function memPlan(cfg) { const m = ($('memMode') && $('memMode').value) || 'auto'; if (PLANS[m]) return PLANS[m]; return (cfg && cfg.C * cfg.N > 192) ? PLANS.fixed16 : PLANS.fast; }
 function microFor(cfg) { return memPlan(cfg).micro; }
 function mkTrainer() { return GM.makeTrainer(T.model, { grad: gradKind(), micro: microFor(T.cfg) }); }
 function ensureTrainer() { if (!T.trainer || T.trainer.name !== gradKind() || (T.trainer.micro || 0) !== microFor(T.cfg)) { if (T.trainer) T.trainer.dispose(); T.trainer = mkTrainer(); log('卷积梯度实现：' + $('grad').selectedOptions[0].textContent + '（Adam 动量已重置）'); } }
@@ -173,7 +186,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && T.r
 // Safari 的 WebGPU 出错时有时直接卡死（读数一直不返回，也不报错），页面内没法救。
 // 办法：步数长时间不动或出错 → 把最近的快照存进本机 → 刷新页面（拿到全新的 GPU）→ 自动载入缓存数据并从存档续跑。
 const STALL_MS = 60000;           // 60 秒步数不动就算卡死（正常一步不到 1 秒）
-const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'grad'];
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'grad', 'memMode'];
 function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.imitAll = $('imitAll').checked; return o; }
 function applySettings(o) { if (!o) return; SETTING_IDS.forEach(k => { if (o[k] != null) $(k).value = o[k]; }); if (o.imitAll != null) $('imitAll').checked = o.imitAll; }
 function autoGet() { try { return JSON.parse(localStorage.getItem('gio_auto') || 'null'); } catch (e) { return null; } }
@@ -223,12 +236,12 @@ async function trainLoop() {
   ensureTrainer(); const S = new GM.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 64, imitateAll: $('imitAll').checked, seed: (Date.now() & 0xffff), crop: memPlan(T.cfg).crop });
   const plan = memPlan(T.cfg);
   let valSet = ensureValSet(); const hadAdam = T.step > 0 && T.trainer.opt && T.trainer.opt.t > 0;
-  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + (plan.big ? '，省显存模式（固定 26×26，每 ' + T.trainer.micro + ' 个样本分一份算梯度）' : '') + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
+  log('开始训练：' + T.cfg.name + '，批大小 ' + bs + '，学习率 ' + base + '，总步数 ' + T.total + '，梯度 ' + T.trainer.name + '，显存模式 ' + plan.name + (T.step ? '（从第 ' + T.step + ' 步继续' + (hadAdam ? '' : '，Adam 动量已重置') + '）' : ''));
   let tPrev = performance.now(), sPrev = T.step, lastCk = T.step, lastSnap = T.step, consec = 0, recovered = 0, restoredAt = -1;
   T.t0 = performance.now(); T.trims = 0; T.memLogFrom = T.step; T.snap = null; dbg.length = 0; watchDevice(); restarting = false;
   { const a = autoGet() || {}; let hasData = false; try { hasData = !!(await idbGet('data')); } catch (e) {}
     autoSet(Object.assign(a, { on: 1, settings: getSettings(), data: hasData })); if (!hasData) log('（数据没缓存到本机：万一卡住只能手动续跑）'); }
-  startWatchdog();
+  startWatchdog(); heartbeatStart(); heartbeat('开始 ' + plan.name + ' 批 ' + bs);
   // 出错时：打印崩溃前的记录 → 重建 GPU → 回到最近的内存快照 → 接着跑
   const handleCrash = async (e) => {
     log('✖ 训练出错：' + ((e && e.message) || e)); console.error(e);
@@ -243,10 +256,14 @@ async function trainLoop() {
   };
   while (T.running && T.step < T.total) {
     try {
-      if (!T.snap) { await takeSnap(); heartbeat(); }
+      if (!T.snap) { await takeSnap(); heartbeat('快照'); }
       const t = GM.toTensors(S.nextBatch(bs)); T.lastShape = t.x.shape.join('×'); let r;
       try { r = T.trainer.step(t, lrAt(T.step, base, T.total), 1.0); } finally { Object.values(t).forEach(x => x.dispose()); }
       T.step++; T.samples += bs; touch();
+      if (T.step - T.memLogFrom <= 5) heartbeat('前几步');
+      { const al = gpuAlloc(); if (al > GUARD_MB * 1048576) {             // 显存护栏：快到危险线时先释放空闲缓冲；真在用的都超了就停下，不让系统把页面杀掉
+          trimGpuPool(0); T.trims++; const used = gpuUsed(); heartbeat('护栏');
+          if (used > GUARD_MB * 1048576) { log('✖ 显存护栏：这一步真正在用的显存就有 ' + mb(used) + '，超过安全线 ' + GUARD_MB + 'MB，已停下来（没让系统杀掉页面）。请把“显存模式”换成更省的一档，或把批大小减半。'); T.running = false; autoOff(); Object.values(r).forEach(x => x.dispose()); break; } } }
       if (T.step % 10 === 0) {
         const p = (await r.pol.data())[0], g = (await r.gnorm.data())[0]; Object.values(r).forEach(x => x.dispose());
         if (!isFinite(p) || !isFinite(g)) { log('✖ 损失出现 NaN/Inf，已停止。建议降低学习率或换 WebGL 后端重试。'); T.running = false; break; }
@@ -254,7 +271,7 @@ async function trainLoop() {
         if (T.step % 100 === 0 && T.step - (T.memLogFrom || 0) <= 1000) { let gm = {}; try { gm = tf.memory(); } catch (e) {} log('第 ' + T.step + ' 步 | GPU 已分配 ' + mb(gm.numBytesAllocatedInGPU) + ' | 张量 ' + gm.numTensors + ' | 释放缓冲 ' + T.trims + ' 次'); }
         T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05; T.hist.push({ s: T.step, l: T.ema });
         const now = performance.now(), sps = (T.step - sPrev) * bs / ((now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step;
-        refreshStats(); if (T.step % 50 === 0) { drawChart(); heartbeat(); }
+        refreshStats(); heartbeat(); if (T.step % 50 === 0) drawChart();
         if (T.step % valEvery === 0 && valSet) { const ev = await GM.evaluate(T.model, valSet); T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
           let gm = {}; try { gm = tf.memory(); } catch (e) {}
           log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 训练损失 ' + fmt(T.ema) + (gm.numBytesAllocatedInGPU != null ? ' | GPU 已分配 ' + mb(gm.numBytesAllocatedInGPU) : '')); refreshStats(); drawChart(); }
@@ -463,7 +480,7 @@ async function main() {
     $('grad').value = 'cpu';
   }
   const be = $('backend'); be.textContent = '后端：' + b + (b === 'webgpu' ? '（GPU）' : b === 'webgl' ? '（GPU，WebGL）' : '（CPU，很慢）'); if (b === 'cpu') be.style.background = 'var(--bad)', be.style.color = '#fff';
-  log('后端：' + b); envInfo(); drawChart(); await probeCkpt(); refreshButtons(); { const a = autoGet(); if (a && a.on) await autoResumeIfNeeded(); else checkLastRun(); }
+  log('后端：' + b + ' | 版本 ' + VERSION); envInfo(); drawChart(); await probeCkpt(); refreshButtons(); checkLastRun(); { const a = autoGet(); if (a && a.on) await autoResumeIfNeeded(); }
   window.__gio = { D, T, log };      // 方便调试
 }
 main().catch(e => { log('✖ 启动失败：' + (e && e.message || e)); console.error(e); });
