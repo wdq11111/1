@@ -14,7 +14,7 @@ function gpuState() {
   let m = {}, peak = {}; try { m = tf.memory(); peak = (tf.getBackend() === 'webgpu' && tf.backend().bufferManager.gioBudget) || {}; } catch (e) {}
   return (T.cfg ? T.cfg.name + ' ' : '') + 'step ' + T.step + ' | ' + tf.getBackend() + ' | 张量 ' + m.numTensors + ' | 张量字节 ' + mb(m.numBytes) + ' | GPU 在用 ' + mb(m.numBytesInGPU) + ' 已分配 ' + mb(m.numBytesAllocatedInGPU) + ' | 峰值在用 ' + mb(peak.peakUsed) + ' / 已分配 ' + mb(peak.peakAllocated) + ' | 拒绝分配 ' + (peak.denied || 0) + ' | 释放缓冲 ' + (T.trims || 0) + ' 次 | 形状 ' + (T.lastShape || '?') + ' | ' + document.visibilityState + ' | 已跑 ' + (((performance.now() - (T.t0 || performance.now())) / 1000) | 0) + 's';
 }
-const VERSION = 'v9';
+const VERSION = 'v10';
 function hbLoad() { try { return JSON.parse(localStorage.getItem('gio_hb') || 'null'); } catch (e) { return null; } }
 function heartbeat(tag) {          // 心跳写进 localStorage：页面被系统直接杀掉时，刷新后还能看到最后的显存记录
   const st = (tag ? tag + ' | ' : '') + gpuState(); dbg.push(st); if (dbg.length > 8) dbg.shift();
@@ -142,12 +142,13 @@ function newModel(cfg) {
 }
 function gradKind(cfg = T.cfg) {
   const mode = $('grad').value, b = tf.getBackend();
-  if (mode === 'cpu' && b !== 'cpu' || mode === 'tiled' && b !== 'webgpu' || !mode || mode === 'auto') return b === 'cpu' ? 'cpu' : cfg && cfg.C * cfg.N > 192 ? 'packed' : 'custom';
+  if (mode === 'cpu' && b !== 'cpu' || mode === 'tiled' && b !== 'webgpu' || !mode || mode === 'auto') return b === 'cpu' ? 'cpu' : cfg && cfg.C * cfg.N > 192 ? 'packed' : b === 'webgpu' ? 'builtin' : 'custom';
   return mode;
 }
 // Explicit fast mode remains available for small/tiny, but never bypasses the
 // conservative medium/large cap. Logical batch and model dimensions stay unchanged.
 const PLANS = {
+  turbo: { name: '极速（裁剪尺寸，每 10 步同步一次）', crop: true, micro: 0, valBs: 64, cap: 768, hard: 1152, turbo: true },
   fast: { name: '快速（裁剪尺寸，逐步等待）', crop: true, micro: 0, valBs: 16, cap: 512, hard: 1024 },
   fixed16: { name: '兼容旧设置（最多8个一份）', crop: false, micro: 8, valBs: 8, cap: 384, hard: 768 },
   fixed8: { name: '固定 26×26 / 8', crop: false, micro: 8, valBs: 8, cap: 384, hard: 768 },
@@ -157,7 +158,7 @@ const PLANS = {
 };
 function memPlan(cfg) {
   const m = $('memMode').value || 'auto', big = cfg && cfg.C * cfg.N > 192, large = cfg && cfg.C >= 96;
-  let p = PLANS[m] || (big ? PLANS[large ? 'fixed2' : 'fixed4'] : PLANS.fast);
+  let p = PLANS[m] || (big ? PLANS[large ? 'fixed2' : 'fixed4'] : PLANS.turbo);
   if (big && (!p.micro || p.micro > (large ? 4 : 8))) p = PLANS[large ? 'fixed2' : 'fixed4'];
   if (tf.getBackend() === 'cpu' && !p.micro) p = PLANS.fixed4;
   return p;
@@ -171,9 +172,10 @@ async function ensureTrainer() {
   log('卷积梯度实现：' + T.trainer.name + (state ? '（Adam 动量保留）' : ''));
 }
 function currentCfg() { const k = $('preset').value; return Object.assign({ name: k }, GM.PRESETS[k]); }
+const VAL_N = 2048;
 function ensureValSet() {
   const vb = memPlan(T.cfg).valBs; if (D.valSet && D.valBs === vb) return D.valSet; if (!D.val.length) { log('没有验证局，验证指标不可用'); return null; }
-  D.valSet = GM.makeValSet(D.val, 512 / vb, vb, 777, true); D.valBs = vb; log('验证集：512 样本，按需逐批生成，不常驻张量'); return D.valSet;
+  D.valSet = GM.makeValSet(D.val, Math.ceil(VAL_N / vb), vb, 777, true); D.valBs = vb; log('验证集：' + Math.ceil(VAL_N / vb) * vb + ' 样本（v10 起从 512 加到 2048，成绩更稳；和以前的数字不是同一套题），按需逐批生成'); return D.valSet;
 }
 function lrAt(step, base, total) { const w = 100; if (step < w) return base * (step + 1) / w; const p = Math.min(1, (step - w) / Math.max(1, total - w)); return base * (0.1 + 0.9 * 0.5 * (1 + Math.cos(Math.PI * p))); }
 
@@ -258,7 +260,7 @@ async function trainLoop() {
   $('bs').value = bs; T.total = parseInt($('total').value) || 30000;
   const valEvery = Math.max(10, parseInt($('valEvery').value) || 500), plan = memPlan(T.cfg);
   const barrier = (phase, end, total) => gpuBarrier(plan, phase, end, total);
-  let lastCk = T.step, tPrev = performance.now(), sPrev = T.step, failed = false;
+  let lastCk = T.step, tPrev = performance.now(), sPrev = T.step, failed = false; T.tWin = performance.now(); T.tWinStep = T.step; T.tSample = 0;
   try {
     if (tf.getBackend() === 'webgpu') { const b = installBudget(); b.hard = plan.hard * GIOGpuBudget.MiB; b.peakUsed = gpuUsed(); b.peakAllocated = gpuAlloc(); b.denied = 0; }
     watchDevice(); heartbeatStart(); heartbeat('初始化 ' + plan.name); startWatchdog(); await startWake();
@@ -273,17 +275,27 @@ async function trainLoop() {
     while (T.running && T.step < T.total) {
       while (document.hidden && T.running) { touch(); await sleep(500); }
       if (!T.running) break;
-      const raw = S.nextBatch(bs); T.lastShape = [Math.min(bs, plan.micro || bs), ...raw.crop, GIO.NC].join('×');
-      let r, p, g, v;
-      try {
-        r = await T.trainer.stepBounded(raw, lrAt(T.step, base, T.total), 1, { barrier, before: (start, end, total) => { if (restarting || T.gpuLost) throw Error('GPU restart pending'); if (T.step < 10 || start === 0) heartbeat('开始分批 ' + start + '-' + end + '/' + total); } });
-        p = (await r.pol.data())[0]; g = (await r.gnorm.data())[0]; v = (await r.val.data())[0];
-        if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档');
-      } finally { if (r) tf.dispose(r); }
+      const tS0 = performance.now(); const raw = S.nextBatch(bs); T.tSample = (T.tSample || 0) + performance.now() - tS0; T.lastShape = [Math.min(bs, plan.micro || bs), ...raw.crop, GIO.NC].join('×');
+      let r, p = null, g, v;
+      if (plan.turbo) {
+        // 极速：连续提交，不逐步等 GPU；每 10 步读一次损失并做一次 GPU 栅栏（显存护栏仍在每次分配前生效）
+        const sync = T.step < 10 || (T.step + 1) % 10 === 0 || T.step + 1 === T.total;
+        const tt = GM.toTensors(raw);
+        try { r = T.trainer.step(tt, lrAt(T.step, base, T.total), 1); } finally { tf.dispose(Object.values(tt)); }
+        try { if (sync) { p = (await r.pol.data())[0]; g = (await r.gnorm.data())[0]; v = (await r.val.data())[0]; } } finally { tf.dispose(r); r = null; }
+        if (sync) { if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档'); await barrier('update', bs, bs); }
+      } else {
+        try {
+          r = await T.trainer.stepBounded(raw, lrAt(T.step, base, T.total), 1, { barrier, before: (start, end, total) => { if (restarting || T.gpuLost) throw Error('GPU restart pending'); if (T.step < 10 || start === 0) heartbeat('开始分批 ' + start + '-' + end + '/' + total); } });
+          p = (await r.pol.data())[0]; g = (await r.gnorm.data())[0]; v = (await r.val.data())[0];
+          if (![p,g,v].every(Number.isFinite)) throw Error('NaN/Inf: 取消本步，保留最近有效存档');
+        } finally { if (r) tf.dispose(r); }
+      }
       if (restarting || T.gpuLost) return;
-      T.step++; T.samples += bs; touch(); T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05;
+      T.step++; T.samples += bs; touch(); if (p != null) T.ema = T.ema == null ? p : T.ema * 0.95 + p * 0.05;
       if (T.step <= 10 || T.step % 10 === 0 || T.step === T.total) { T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); const now = performance.now(); const sps = (T.step - sPrev) * bs / Math.max(0.001, (now - tPrev) / 1000); T.spsEma = T.spsEma ? T.spsEma * 0.7 + sps * 0.3 : sps; tPrev = now; sPrev = T.step; refreshStats(); heartbeat('步已完成'); if (T.step % 50 === 0 || T.step <= 10) drawChart(); }
       if (T.step <= 5 || T.step % 100 === 0) log('第 ' + T.step + ' 步 | loss ' + fmt(p) + ' | ' + gpuState());
+      if (T.step % 100 === 0) { const now = performance.now(), n = T.step - (T.tWinStep || 0); if (T.tWin && n > 0) log('耗时拆解（最近 ' + n + ' 步）：每步共 ' + ((now - T.tWin) / n).toFixed(0) + ' ms，其中 CPU 准备数据 ' + (T.tSample / n).toFixed(0) + ' ms，其余（GPU 计算/等待/存档/验证）' + ((now - T.tWin - T.tSample) / n).toFixed(0) + ' ms'); T.tWin = now; T.tWinStep = T.step; T.tSample = 0; }
       if (T.step === 1 || T.step === 5 || T.step === 10 || T.step - lastCk >= SNAP_EVERY || T.step === T.total) { heartbeat('存档开始'); await takeSnap(); if (await saveCkpt(true, true)) { lastCk = T.step; T.durable = true; } touch(); heartbeat('存档结束'); }
       if (T.running && T.step % valEvery === 0 && valSet) {
         heartbeat('验证开始'); const ev = await GM.evaluate(T.model, valSet, barrier, () => T.stopRequested); if (!ev) break; T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc });
@@ -312,7 +324,7 @@ async function onBench() {
     const cfg = currentCfg(), plan = memPlan(cfg), bs = Math.max(1, Math.min(256, parseInt($('bs').value) || 64));
     if (tf.getBackend() === 'webgpu') { const b = installBudget(); b.hard = plan.hard * GIOGpuBudget.MiB; }
     m = GM.buildModel(cfg); init = m.getWeights().map(w => w.clone());
-    const modes = tf.getBackend() === 'cpu' ? ['cpu'] : ['custom','packed'];
+    const modes = tf.getBackend() === 'cpu' ? ['cpu'] : ['builtin','custom','packed'];
     const barrier = (phase,end,total) => gpuBarrier(plan,phase,end,total);
     const sampler = () => new GM.Sampler(D.train,{seed:7,poolSize:16,crop:plan.crop});
     const rows = []; log('安全测速：同样初始权重与采样，逻辑批 ' + bs + '，分批 ' + Math.min(bs,plan.micro||bs) + '，每种实现只跑 1 次预热 + 2 次计时，不试超大批。');
