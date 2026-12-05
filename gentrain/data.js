@@ -129,6 +129,81 @@ async function playVsRandom(eng, recs, nGames, o) {
   res.ticks = Math.round(res.ticks / nGames); return res;
 }
 
+// ---------------- 批量对局（自我对弈 / 两个模型互打）----------------
+// 在合法动作里按 logits 采样（和对局测试一样的“严格”掩码：不往已知的山上走）。只遍历合法动作，不扫 5408 维
+const _pvis = new Uint8Array(NT), _pl = new Int32Array(NT * 8), _pz = new Float64Array(NT * 8);
+function pickMove(g, p, mem, logits, k, hh, ww, rng, temp) {
+  const W = g.W, H = g.H, own = g.owner, arm = g.army; GIO.computeVis(g, p, _pvis); let n = 0;
+  for (let i = 0; i < g.n; i++) if (own[i] === p && arm[i] > 1) {
+    const r = (i / W) | 0, c = i - r * W, lb = ((k * hh + r) * ww + c) * 8;
+    for (let d = 0; d < 4; d++) { const rr = r + DR[d], cc = c + DC[d]; if (rr < 0 || rr >= H || cc < 0 || cc >= W) continue;
+      const j = rr * W + cc; if (g.mount[j] && (_pvis[j] || mem.mount[j])) continue;
+      const a = (r * P + c) * 8 + d * 2; _pl[n] = a; _pz[n] = logits[lb + d * 2]; n++; _pl[n] = a + 1; _pz[n] = logits[lb + d * 2 + 1]; n++; }
+  }
+  if (!n) return -1;
+  let b = 0; for (let i = 1; i < n; i++) if (_pz[i] > _pz[b]) b = i;
+  if (!(temp > 0)) return _pl[b];
+  const mx = _pz[b]; let sum = 0; for (let i = 0; i < n; i++) { _pz[i] = Math.exp((_pz[i] - mx) / temp); sum += _pz[i]; }
+  let u = rng() * sum; for (let i = 0; i < n; i++) { u -= _pz[i]; if (u <= 0) return _pl[i]; } return _pl[n - 1];
+}
+// 对局记录 → 和人类回放一样的紧凑结构（GIO.prepare 的输出），可以直接喂给 Sampler 训练
+function makeRecord(base, moves, winner, id) {
+  const mv = Int16Array.from(moves);
+  return { id, w: base.w, h: base.h, stars: [0, 0], winner, usernames: ['self', 'self'], generals: base.generals.slice(), mountains: base.mountains, cities: base.cities,
+    cityArmies: base.cityArmies, mv, nmoves: mv.length / 5, afks: [], selfPlay: 1 };
+}
+// 批量对局：engA 下每局的 aSide 那一方（第 i 局 aSide = i % 2，两边轮换），engB 下另一方。engA === engB 时是自我对弈（一次推理两边一起算）。
+// o：{ temp, tempB, maxTick, seed, record（记录分出胜负的对局）, recordAll（测试用：超时的也记录）, onProgress(tick), stop(), debugObs }
+// 返回 { games: [{ winner, aSide, ticks, rec }], winA, loseA, timeoutAhead, timeoutBehind, n, ticks }（结果都从 A 的角度）
+async function playGames(engA, engB, recs, nGames, o) {
+  o = o || {}; const rng = mulberry32(o.seed || 7), maxTick = o.maxTick || 1000, tA = o.temp == null ? 1 : o.temp, tB = o.tempB == null ? tA : o.tempB, same = engA === engB;
+  const feat = !!(engA.cfg && engA.cfg.feat), NCx = feat ? NCF : GIO.NC, upd = feat ? GIO.updateMemF : GIO.updateMem;
+  if (!same && !!(engB.cfg && engB.cfg.feat) !== feat) throw Error('两个模型的输入不一样（一个有规则特征，一个没有），不能互打');
+  const games = [];
+  for (let i = 0; i < nGames; i++) { const base = recs[(rng() * recs.length) | 0], g = new GIO.Game(base);
+    games.push({ i, base, g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], aSide: i % 2, a: [-1, -1], moves: o.record || o.recordAll ? [] : null, ticks: 0 }); }
+  const batches = new Map(), getBatch = (eng) => { let b = batches.get(eng); if (!b) { b = newBatch(eng.Bcap, NCx); batches.set(eng, b); } return b; };
+  async function run(eng, req, temp, hh, ww) {
+    const cap = eng.Bcap, hw = hh * ww, batch = getBatch(eng);
+    for (let s0 = 0; s0 < req.length; s0 += cap) {
+      const part = req.slice(s0, s0 + cap), B = part.length;
+      batch.x.fill(0, 0, B * hw * NCx); batch.sm.fill(0, 0, B * SMW);
+      for (let k = 0; k < B; k++) { const s = part[k][0], p = part[k][1], xs = batch.x.subarray(k * hw * NCx, (k + 1) * hw * NCx);
+        const sc = feat ? GIO.buildObsF(s.g, p, s.mem[p], s.hist, xs, true, ww) : GIO.buildObs(s.g, p, s.mem[p], xs, true, ww);
+        batch.smf[k * SMW + 3] = s.g.H * s.g.W; GIO.valueScalars(s.g, p, sc, batch.smf, k * SMW + SCB);
+        if (o.debugObs) o.debugObs(s, p); }
+      batch.B = B; batch.hh = hh; batch.ww = ww;
+      const out = await eng.predict(batch);
+      for (let k = 0; k < B; k++) { const s = part[k][0], p = part[k][1]; s.a[p] = pickMove(s.g, p, s.mem[p], out.logits, k, hh, ww, rng, temp); }
+    }
+  }
+  for (let tick = 0; tick < maxTick; tick++) {
+    if (o.stop && o.stop()) break;
+    const act = games.filter(s => !s.g.over()); if (!act.length) break;
+    let mh = 0, mw = 0; for (const s of act) { mh = Math.max(mh, s.g.H); mw = Math.max(mw, s.g.W); }
+    const hh = bucketOf(mh), ww = bucketOf(mw), rA = [], rB = [];
+    for (const s of act) { upd(s.g, 0, s.mem[0]); upd(s.g, 1, s.mem[1]); s.a[0] = s.a[1] = -1;
+      for (let p = 0; p < 2; p++) (same || p === s.aSide ? rA : rB).push([s, p]); }
+    await run(engA, rA, tA, hh, ww); if (rB.length) await run(engB, rB, tB, hh, ww);
+    for (const s of act) {
+      const g = s.g;
+      if (s.moves) { const first = g.turn % 2 === 0 ? 0 : 1;      // 和 playTick 同样的先后顺序记下来，回放时结果完全一样
+        for (const p of [first, 1 - first]) if (s.a[p] >= 0) { const d = GIO.decodeAction(g.W, s.a[p]); s.moves.push(p, d.s, d.e, d.f, g.turn); } }
+      GIO.playTick(g, s.a, s.hist); s.ticks++;
+    }
+    if (o.onProgress) await o.onProgress(tick);
+  }
+  const res = { games: [], winA: 0, loseA: 0, timeoutAhead: 0, timeoutBehind: 0, n: nGames, ticks: 0 };
+  for (const s of games) {
+    const g = s.g, me = s.aSide; let winner = -1;
+    if (g.over()) { winner = g.deaths.indexOf(0) >= 0 ? 1 : 0; (winner === me) ? res.winA++ : res.loseA++; }
+    else { let my = 0, op = 0; for (let i = 0; i < g.n; i++) { if (g.owner[i] === me) my += g.army[i]; else if (g.owner[i] >= 0) op += g.army[i]; } (my > op) ? res.timeoutAhead++ : res.timeoutBehind++; }
+    const rec = s.moves && (winner >= 0 || o.recordAll) ? makeRecord(s.base, s.moves, winner, 'sp-' + (o.seed || 7) + '-' + s.i) : null;
+    res.games.push({ winner, aSide: me, ticks: s.ticks, rec, g: o.recordAll ? g : undefined }); res.ticks += s.ticks;
+  }
+  res.ticks = Math.round(res.ticks / Math.max(1, nGames)); return res;
+}
+
 // ---------------- 权重文件（和 v14 同一种格式：gio-imitation-v1；旧结构 arch v2-mask，规则特征模型 arch v3-feat、输入 42 通道）----------------
 const ARCH = 'v2-mask', ARCH_F = 'v3-feat';
 const archOf = (cfg) => cfg && cfg.feat ? ARCH_F : ARCH;
@@ -153,6 +228,6 @@ function parseWeights(json) {
   return { cfg, meta: o.meta || {}, arch: o.cfg && o.cfg.arch, weights, legacy };
 }
 
-const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
+const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, playGames, makeRecord, pickMove, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
 if (typeof module !== 'undefined' && module.exports) module.exports = GD; else root.GD = GD;
 })(typeof self !== 'undefined' ? self : this);

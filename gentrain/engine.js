@@ -50,6 +50,7 @@ function initWeights(cfg, seed) {
   const convs = [net.stem, ...net.blocks.flatMap(b => [b.c1, b.c2]), net.ph, net.pol];
   for (const c of convs) uni(c.w, Math.sqrt(3 * c.scale / (c.k * c.k * c.cin)));
   for (const d of [net.d1, net.d2]) uni(d.w, Math.sqrt(6 / (d.i + d.o)));
+  uni(net.vs, Math.sqrt(6 / (NSV + 64)));     // v23：新模型的 vs 随机初始化（全 0 时只读全局量的价值头，隐藏层预激活恒为 0，relu 全死、学不动）；旧存档载入时仍补 0
   return W;
 }
 // 每层显存（字节）粗估，用来在建模型前提示
