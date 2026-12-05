@@ -1,7 +1,7 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v26';
+const VERSION = 'v26.1';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
@@ -15,7 +15,10 @@ function log(s) { const el = $('log'), t = new Date().toLocaleTimeString('zh-CN'
 const fmt = (x, d) => (x == null || !isFinite(x)) ? '–' : x.toFixed(d == null ? 3 : d);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const _mc = new MessageChannel(), _mq = []; _mc.port1.onmessage = () => { const f = _mq.shift(); if (f) f(); };
-const yieldNow = () => new Promise(r => { _mq.push(r); _mc.port2.postMessage(0); });     // 让出主线程（不会像 setTimeout 那样被限流）
+// 让出主线程。平时用 MessageChannel（不会像 setTimeout 那样被限流）；但连续这样让出时 iPad Safari 可能一直轮不到刷新画面和处理点击，
+// 所以每过 50 ms 改用一次真正的定时器，保证页面有空隙响应（v26.1）
+let _breath = 0;
+const yieldNow = () => new Promise(r => { if (performance.now() - _breath > 50) setTimeout(() => { _breath = performance.now(); r(); }, 0); else { _mq.push(r); _mc.port2.postMessage(0); } });
 const esc = (s) => String(s).replace(/[<&]/g, c => c === '<' ? '&lt;' : '&amp;');
 function setBusy(b) { T.busy = b; refreshButtons(); }
 function refreshButtons() {
@@ -130,7 +133,7 @@ async function onHF() {
     if (D.all.length) setData(D.all.filter(r => !r.hf)); hfButton(); log('已去掉公开高手数据'); refreshButtons(); return;
   }
   lsSet('gio_hf', 1); setBusy(true);
-  try { const t0 = performance.now(), recs = D.all.slice(), add = mergeInto(recs, await hfRecs()); if (!recs.length) throw Error('没有读到对局'); setData(recs, t0); log('合并公开高手数据：新增 ' + add + ' 局（以后载入数据会自动合并）'); }
+  try { const t0 = performance.now(), recs = D.all.slice(), add = mergeInto(recs, await hfRecs()); if (!recs.length) throw Error('没有读到对局'); setData(recs, t0); D.cached = true; log('合并公开高手数据：新增 ' + add + ' 局（以后载入数据会自动合并）'); }
   catch (e) { try { localStorage.removeItem('gio_hf'); } catch (e2) {} $('dataInfo').innerHTML = '<span class="bad">公开数据合并失败：' + esc(e.message || e) + '</span>'; log('公开数据合并失败：' + (e.message || e)); hfButton(); }
   setBusy(false);
 }
@@ -144,7 +147,7 @@ async function onDataFile(ev) {
 }
 async function loadCachedData(restoreLimit) {
   let d = null; try { d = await idbGet('data'); } catch (e) {}
-  if (!d) { if (useHF()) return await loadData(null); log('本机没有缓存的训练数据，请先选择文件'); return false; }     // 只用公开数据也能自动续跑
+  if (!d) { if (useHF()) { const ok = await loadData(null); D.cached = ok; return ok; } log('本机没有缓存的训练数据，请先选择文件'); return false; }     // 只用公开数据也能自动续跑
   if (restoreLimit) $('maxGames').value = d.maxGames || 20000;
   const ok = await loadData(new File([d.buf], d.name)); D.cached = ok;
   if (ok && !restoreLimit) { d.maxGames = parseInt($('maxGames').value) || 20000; try { await idbPut('data', d); } catch (e) {} }
@@ -248,32 +251,54 @@ async function validate(valSet) {
   if (ev.base) log('   价值头：准确率 ' + (ev.vAcc * 100).toFixed(1) + '%（当前权重 ' + (raw.vAcc * 100).toFixed(1) + '%）｜验证 MSE ' + ev.vMse.toFixed(3) + '（训练 ' + fmt(T.vlEma) + '，全猜 0 是 1.000）｜对照：只看谁兵多 ' + (ev.base.army * 100).toFixed(1) + '%，只看谁地多 ' + (ev.base.land * 100).toFixed(1) + '%｜d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，平均 |v| ' + fmt(T.absVEma, 2));
   refreshStats(); drawChart(); touch(); heartbeat('验证结束');
 }
+// v26.1：训练数据在后台线程（Web Worker，sampler-worker.js）里取，主线程只录 GPU 命令，训练时页面不卡、取数据和 GPU 也能同时进行。
+// Worker 起不来或出错就自动退回主线程取数据（和 v26 一样）。
+function makeFeeder(recs, opts, bs) {
+  const nc = GIO.ncOf(opts.feat), q = [], waiters = []; let w = null, local = null;
+  const fallback = (why) => { if (local) return; log('⚠ 后台取数据没起来（' + why + '），改回主线程取数据，页面可能会卡'); local = new GD.Sampler(recs, opts); try { if (w) w.terminate(); } catch (e) {} w = null;
+    while (waiters.length) waiters.shift()(local.nextBatch(bs)); };
+  try {
+    w = new Worker('sampler-worker.js?v=26.1');
+    w.onmessage = (ev) => { const m = ev.data;
+      if (m.type === 'batch') { const b = { cap: bs, nc, B: m.B, hh: m.hh, ww: m.ww, denom: m.denom, x: new Float32Array(m.x), sm: new Uint32Array(m.s), worker: true }; if (waiters.length) waiters.shift()(b); else q.push(b); }
+      else if (m.type === 'error') fallback(m.msg); };
+    w.onerror = (ev) => { ev.preventDefault && ev.preventDefault(); fallback(ev.message || '脚本错误'); };
+    w.postMessage({ type: 'init', recs, opts, bs, depth: 3 });
+  } catch (e) { fallback(e.message || String(e)); }
+  return {
+    next() { if (q.length) return q.shift(); if (local) return local.nextBatch(bs); return new Promise(r => waiters.push(r)); },
+    recycle(b) { if (b && b.worker && w) w.postMessage({ type: 'recycle', x: b.x.buffer, s: b.sm.buffer }, [b.x.buffer, b.sm.buffer]); },
+    close() { try { if (w) w.terminate(); } catch (e) {} w = null; q.length = 0; },
+    get bg() { return !!w && !local; }
+  };
+}
 async function trainLoop() {
   if (T.running || T.finishing || restarting) return;
   T.running = true; T.stopRequested = false; T.gpuLost = false; T.bad = 0; T.rlMode = false; refreshButtons();
   const bs = batchSize(), total = parseInt($('total').value) || 30000, valEvery = Math.max(50, parseInt($('valEvery').value) || 500);
   const lrBase = (parseFloat($('lr').value) || 1e-3) * Math.sqrt(bs / 64);
   $('bs').value = bs;
-  let failed = false, tStart = 0; const s0 = T.samples;
+  let failed = false, tStart = 0, F = null; const s0 = T.samples;
   try {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
     applyValueCfg(); const vc = valueCfg();       // 重建过引擎也要重新设
     const feat = GIO.featOf(T.cfg);
     // 同时推进 256 局；每局最多取 96 个样本就换一局（随机起点），对局阶段的分布从头到尾保持不变，和验证集接近
-    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat, aug: true, clean: true });     // v26：旋转/翻转增强 + 清洗（输家最后一段不学，回防局面加重）
+    const sOpts = { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat, aug: true, clean: true };     // v26：旋转/翻转增强 + 清洗（输家最后一段不学，回防局面加重）
     const saved = await checkpoint(true);       // 先存一次，之后出错才能自动续跑
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, mode: 'train', settings: getSettings(), ver: VERSION }));
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');
     const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
+    F = makeFeeder(D.train, sOpts, bs);
     log('开始训练：' + T.cfg.name + '（' + T.eng.n + ' 参数），批 ' + bs + '，学习率 ' + lrBase.toPrecision(3) + '，从第 ' + T.step + ' 步到第 ' + total + ' 步');
     log('价值头：' + (vc.vp > 0 ? '读主干特征 ×' + vc.vp + '，回传进主干 ×' + vc.vb : '只读全局量（兵力、地盘、回合、城数），不读主干特征，策略主干完全不受价值影响') + '；价值损失权重 ' + vc.vw + '；价值头和策略各自裁剪梯度');
     tStart = performance.now(); let tPrev = tStart, sPrev = T.step, lastCk = tStart, tSample = 0, tEnc = 0, tWin = tStart, wStep = T.step;
     T.spsEma = 0;
     while (T.running && T.step < total) {
       if (document.hidden) { while (document.hidden && T.running) { touch(); await sleep(500); } tPrev = performance.now(); sPrev = T.step; if (!T.running) break; }
-      const t0 = performance.now(), batch = S.nextBatch(bs), t1 = performance.now();
-      T.eng.trainStep(batch, lrAt(T.step, lrBase, total), 1);
+      const t0 = performance.now(), batch = await F.next(), t1 = performance.now();
+      T.eng.trainStep(batch, lrAt(T.step, lrBase, total), 1); F.recycle(batch);      // 数据已经拷进 GPU，缓冲马上还给后台线程
       const t2 = performance.now(); tSample += t1 - t0; tEnc += t2 - t1;
       T.step++; T.samples += bs;
       if (T.step % SYNC === 0 || T.step === total || T.step <= 2) {
@@ -287,7 +312,7 @@ async function trainLoop() {
       }
       if (T.step % 400 === 0) {
         const now = performance.now(), n = T.step - wStep;
-        log('第 ' + T.step + ' 步 | 损失 ' + fmt(T.ema) + ' | 价值损失 ' + fmt(T.vlEma) + '（d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，|v| ' + fmt(T.absVEma, 2) + '）| 梯度范数 ' + fmt(T.lastGn, 2) + '（价值头 ' + fmt(T.lastGnV, 2) + '）' + ' | 每步 ' + ((now - tWin) / n).toFixed(1) + ' ms，其中 CPU 采样 ' + (tSample / n).toFixed(1) + ' ms、录命令 ' + (tEnc / n).toFixed(1) + ' ms（其余是等 GPU、验证和存档）');
+        log('第 ' + T.step + ' 步 | 损失 ' + fmt(T.ema) + ' | 价值损失 ' + fmt(T.vlEma) + '（d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，|v| ' + fmt(T.absVEma, 2) + '）| 梯度范数 ' + fmt(T.lastGn, 2) + '（价值头 ' + fmt(T.lastGnV, 2) + '）' + ' | 每步 ' + ((now - tWin) / n).toFixed(1) + ' ms，其中' + (F.bg ? '等后台数据 ' : ' CPU 采样 ') + (tSample / n).toFixed(1) + ' ms、录命令 ' + (tEnc / n).toFixed(1) + ' ms（其余是等 GPU、验证和存档）');
         tWin = now; wStep = T.step; tSample = 0; tEnc = 0;
       }
       if (performance.now() - lastCk > CKPT_MS) { heartbeat('存档'); await checkpoint(true); lastCk = performance.now(); touch(); }
@@ -301,6 +326,7 @@ async function trainLoop() {
     failed = true; log('✖ 训练出错：' + (e.message || e)); console.error(e);
     if (!restarting) autoRestart(e.message || String(e)); return;
   } finally {
+    if (F) F.close();
     if (!restarting) {
       T.running = false; T.finishing = true; refreshButtons(); stopWake(); touch();
       try { if (!failed && T.eng) { onMetrics(await T.eng.finish()); await checkpoint(true); } } catch (e) { log('最后一次存档失败，保留上一次存档：' + (e.message || e)); }
@@ -609,7 +635,7 @@ function drawChart() {
 async function main() {
   for (const k of ['gio_backend', 'gio_v13_speed', 'gio_v13_recovery', 'gio_load_cached']) { try { localStorage.removeItem(k); } catch (e) {} }   // v13/v14 的旧设置，已不再使用
   for (const id of SETTING_IDS) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); if (id === 'vW' || id === 'vRead' || id === 'vBack') applyValueCfg(); });
-  const ui = lsGet('gio_ui'); if (ui && !/^v(2[6-9]|[3-9]\d)$/.test(ui.ver || '')) delete ui.preset;      // 从 v25 或更早升级：默认换成 v26 的守家版 f48d
+  const ui = lsGet('gio_ui'); if (ui && !/^v(2[6-9]|[3-9]\d)(\.\d+)?$/.test(ui.ver || '')) delete ui.preset;      // 从 v25 或更早升级：默认换成 v26 的守家版 f48d
   applySettings(ui);
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
   $('btnHF').onclick = () => onHF().catch(e => log('公开数据：' + e.message)); hfButton();
