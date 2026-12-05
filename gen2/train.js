@@ -45,15 +45,20 @@ function startWorker() {
 }
 
 // ---------- 引擎锁（训练、下棋、观看共用一个 GPU 引擎，按顺序来）----------
-let eng = null, device = null, lockP = Promise.resolve();
-function withEng(fn) { const p = lockP.then(fn); lockP = p.catch(() => {}); return p; }
+let eng = null, device = null;
+// 简单的优先队列：观看（hi）先算，训练步排后面
+const EQ = { busy: false, hi: [], lo: [] };
+function withEng(fn, hi) { return new Promise((res, rej) => { (hi ? EQ.hi : EQ.lo).push({ fn, res, rej }); pumpEng(); }); }
+async function pumpEng() {
+  if (EQ.busy) return; const it = EQ.hi.shift() || EQ.lo.shift(); if (!it) return; EQ.busy = true;
+  try { it.res(await it.fn()); } catch (e) { it.rej(e); } finally { EQ.busy = false; pumpEng(); }
+}
 let needMode = 'rl';
 async function onNeed(m) {
   try {
     const out = await withEng(async () => {
-      const aL = await eng.act(m.L, needMode === 'rl' ? 'W' : 'E', needMode === 'rl' ? 0 : 1, 1);
-      const aO = m.O ? await eng.act(m.O, 'O', 1, 1) : null;
-      return { aL, aO };
+      const r = await eng.act2(m.L, needMode === 'rl' ? 'W' : 'E', needMode === 'rl' ? 0 : 1, m.O, 'O', 1, 1);
+      return { aL: r[0], aO: r[1] || null };
     });
     W.w.postMessage({ cmd: 'acts', nid: m.nid, aL: out.aL, aO: out.aO });
     beat();
@@ -155,7 +160,7 @@ async function bcLoop() {
       render();
     }
     if (M.step % CFG.valEvery === 0) await validate();
-    if (M.step % CFG.botEvery === 0) await evalBot();
+    if (M.step % CFG.botEvery === 0) await evalBot(32);
     if (Date.now() - RUN.lastSave > CFG.saveSecs * 1000) await save();
     if (M.step >= M.bcTarget) {
       log('模仿阶段完成：' + fmt(M.step) + ' 步');
@@ -180,13 +185,13 @@ async function validate() {
   bcVerdict(); setLine(''); render();
 }
 function wilson(w, n) { if (!n) return [0, 1]; const z = 1.96, p = w / n, d = 1 + z * z / n, c = p + z * z / (2 * n), r = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)); return [(c - r) / d, (c + r) / d]; }
-async function evalGames(opp, label) {
+async function evalGames(opp, label, n) {
   setLine('评估：' + label + '…'); needMode = 'eval';
-  try { const r = (await W.call('eval', { opp, n: CFG.evalGames })).res; const w = r.wins + 0.5 * r.draws, [lo, hi] = wilson(w, r.n); return { x: M.phase === 'bc' ? M.step : M.round, phase: M.phase, wr: w / r.n, lo, hi, ...r }; }
+  try { const r = (await W.call('eval', { opp, n: n || CFG.evalGames })).res; const w = r.wins + 0.5 * r.draws, [lo, hi] = wilson(w, r.n); return { x: M.phase === 'bc' ? M.step : M.round, phase: M.phase, wr: w / r.n, lo, hi, ...r }; }
   finally { needMode = 'rl'; setLine(''); }
 }
-async function evalBot() {
-  const r = await evalGames('bot', '对规则 bot ' + CFG.evalGames + ' 局'); M.hist.bot.push(r);
+async function evalBot(n) {
+  n = n || CFG.evalGames; const r = await evalGames('bot', '对规则 bot ' + n + ' 局', n); M.hist.bot.push(r);
   log('对规则 bot：' + r.wins + ' 胜 ' + r.losses + ' 负 ' + r.draws + ' 平，胜率 ' + pct(r.wr) + '（95% 区间 ' + pct(r.lo) + '–' + pct(r.hi) + '）'); render();
 }
 function bcVerdict() {
@@ -201,7 +206,7 @@ async function rlRound() {
   const pool = (await get('pool')) || [];
   if (!pool.length) { pool.push(await withEng(() => eng.getWeights('E'))); await put('pool', pool); }
   const k = Math.floor(Math.random() * pool.length); await withEng(async () => eng.setWeights('O', pool[k]));
-  const frozen = M.round < CFG.rlFrozen, lr = cosLr(M.round, isFinite(CFG.rlRounds) ? CFG.rlRounds : 1000, CFG.rlLr, CFG.rlLrMin);
+  const frozen = M.round < CFG.rlFrozen, lr = cosLr(M.round, isFinite(CFG.rlRounds) ? CFG.rlRounds : 1000, CFG.rlLr, CFG.rlLrMin) * (M.lrScale || 1);
   setLine('第 ' + (M.round + 1) + ' 轮：自我对弈（对手：池子里第 ' + (k + 1) + ' 个）');
   needMode = 'rl'; const t0 = performance.now();
   const st = (await W.call('rlRound', { target: CFG.rlGames, G: CFG.rlGames, opp: 'net', lambda: CFG.lambda, topFrac: CFG.topFrac })).stats;
@@ -224,6 +229,12 @@ async function rlRound() {
     const rp = await evalGames('net', '对上一版 ' + CFG.evalGames + ' 局'); M.hist.prev.push(rp);
     log('对上一版：' + rp.wins + ' 胜 ' + rp.losses + ' 负 ' + rp.draws + ' 平，胜率 ' + pct(rp.wr) + '（' + pct(rp.lo) + '–' + pct(rp.hi) + '）');
     await evalBot(); rlVerdict(rp);
+    if (rp.hi < 0.5) {     // 明显比上一版差：退回上一版，学习率减半（自我对弈不会把模型越练越差）
+      const best = pool2[pool2.length - 1]; await withEng(async () => { eng.setWeights('W', best); eng.setWeights('E', best); eng.resetAdam(); });
+      M.lrScale = Math.max(0.125, (M.lrScale || 1) * 0.5); M.rollbacks = (M.rollbacks || 0) + 1;
+      log('这 ' + CFG.evalEvery + ' 轮练坏了（对上一版胜率 ' + pct(rp.wr) + '），退回上一版，学习率减半');
+      M.verdict = { word: '退回上一版', cls: 'bad', why: '最近 ' + CFG.evalEvery + ' 轮让它变弱了（对上一版胜率 ' + pct(rp.wr) + '，区间整体低于 50%），已经退回去，学习率减半接着练。' };
+    }
     if (rp.wr >= CFG.promote) { const e = await withEng(() => eng.getWeights('E')); pool2.push(e); while (pool2.length > CFG.poolMax) pool2.shift(); await put('pool', pool2); M.poolN = pool2.length; log('新版本胜率过 ' + pct(CFG.promote) + '，进对手池（现在 ' + pool2.length + ' 个）'); }
   }
   if (M.round % 5 === 0 || Date.now() - RUN.lastSave > CFG.saveSecs * 1000) await save();
@@ -379,6 +390,6 @@ async function main() {
     if (M && M.running) { log('上次没停就关了（或出错刷新），自动接着练'); start(); }
   } catch (e) { log('✖ ' + (e.message || e)); $('status').textContent = '没法开始'; setLine(e.message || String(e)); }
 }
-window.APP = { withEng, getEng: () => eng, worker: W, log, buildEngineIfNeeded: async () => { if (!eng) { if (!M) throw Error('还没有模型：先在“训练”里开始训练或导入权重'); } return eng; } };
+window.APP = { withEng, withEngHi: (fn) => withEng(fn, true), getEng: () => eng, worker: W, log, buildEngineIfNeeded: async () => { if (!eng) { if (!M) throw Error('还没有模型：先在“训练”里开始训练或导入权重'); } return eng; } };
 main();
 })();

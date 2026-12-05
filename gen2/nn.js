@@ -51,64 +51,70 @@ const MAIN = '@compute @workgroup_size(64) fn main(@builtin(global_invocation_id
 const CV = 'struct Cv { cin: u32, cout: u32, ks: u32, s: u32, hi: u32, wi: u32, ho: u32, wo: u32, woff: u32, z0: u32, z1: u32, z2: u32 };\n@group(0) @binding(1) var<uniform> L: Cv;\n';
 const sb = (i, name, rw, t) => `@group(0) @binding(${i}) var<storage, ${rw ? 'read_write' : 'read'}> ${name}: array<${t || 'vec4<f32>'}>;\n`;
 
+// 卷积都按“一个线程算一行里连续 6 个格子”分块：读进来的一组权重给 6 个格子共用（24/12/6 都能被 6 整除）
+const PX = 6, rep = (f) => Array.from({ length: PX }, (_, p) => f(p)).join('\n');
 function kConvF(res, relu) {
   return U_D + CV + sb(2, 'X') + sb(3, 'Wt') + (res ? sb(4, 'R') : '') + sb(res ? 5 : 4, 'Y', true) + MAIN + ` {
   ${IDX}
-  let co4n = L.cout / 4u; let total = D.B * L.ho * L.wo * co4n; if (idx >= total) { return; }
-  let co4 = idx % co4n; let pos = idx / co4n; let hw = L.ho * L.wo; let b = pos / hw; let r = pos % hw; let yo = r / L.wo; let xo = r % L.wo;
-  let cin4 = L.cin / 4u; let pad = (L.ks - 1u) / 2u;
-  var acc = Wt[(L.woff + L.ks * L.ks * L.cin * L.cout) / 4u + co4];
+  let co4n = L.cout / 4u; let nseg = L.wo / ${PX}u; let total = D.B * L.ho * nseg * co4n; if (idx >= total) { return; }
+  let co4 = idx % co4n; let sg = idx / co4n; let row = sg / nseg; let xs = (sg % nseg) * ${PX}u; let b = row / L.ho; let yo = row % L.ho;
+  let cin4 = L.cin / 4u; let pad = (L.ks - 1u) / 2u; let iw = i32(L.wi);
+  let bias = Wt[(L.woff + L.ks * L.ks * L.cin * L.cout) / 4u + co4];
+${rep(p => `  var a${p} = bias;`)}
   for (var ty = 0u; ty < L.ks; ty = ty + 1u) {
     let yi = i32(yo * L.s + ty) - i32(pad); if (yi < 0 || yi >= i32(L.hi)) { continue; }
+    let rb = (b * L.hi + u32(yi)) * L.wi;
     for (var tx = 0u; tx < L.ks; tx = tx + 1u) {
-      let xi = i32(xo * L.s + tx) - i32(pad); if (xi < 0 || xi >= i32(L.wi)) { continue; }
-      let xb = ((b * L.hi + u32(yi)) * L.wi + u32(xi)) * cin4;
+${rep(p => `      let x${p}i = i32((xs + ${p}u) * L.s + tx) - i32(pad); let f${p} = select(0.0, 1.0, x${p}i >= 0 && x${p}i < iw); let i${p} = (rb + u32(clamp(x${p}i, 0, iw - 1))) * cin4;`)}
       let wb = L.woff / 4u + (ty * L.ks + tx) * L.cin * co4n + co4;
       for (var c4 = 0u; c4 < cin4; c4 = c4 + 1u) {
-        let x = X[xb + c4]; let w0 = wb + c4 * 4u * co4n;
-        acc = acc + x.x * Wt[w0] + x.y * Wt[w0 + co4n] + x.z * Wt[w0 + 2u * co4n] + x.w * Wt[w0 + 3u * co4n];
+        let wi = wb + c4 * 4u * co4n; let w0 = Wt[wi]; let w1 = Wt[wi + co4n]; let w2 = Wt[wi + 2u * co4n]; let w3 = Wt[wi + 3u * co4n];
+${rep(p => `        { let x = X[i${p} + c4] * f${p}; a${p} = a${p} + x.x * w0 + x.y * w1 + x.z * w2 + x.w * w3; }`)}
       }
     }
   }
-  ${res ? 'acc = acc + R[idx];' : ''}${relu ? ' acc = max(acc, vec4<f32>(0.0));' : ''}
-  Y[idx] = acc;
+  let ob = (row * L.wo + xs) * co4n + co4;
+${rep(p => `  { var v = a${p};${res ? ` v = v + R[ob + ${p}u * co4n];` : ''}${relu ? ' v = max(v, vec4<f32>(0.0));' : ''} Y[ob + ${p}u * co4n] = v; }`)}
 }`;
 }
 function kConvB(acc) {      // 对输入求导（支持步长 2）
   return U_D + CV + sb(2, 'DY') + sb(3, 'Wt') + sb(4, 'DX', true) + MAIN + ` {
   ${IDX}
-  let ci4n = L.cin / 4u; let co4n = L.cout / 4u; let total = D.B * L.hi * L.wi * ci4n; if (idx >= total) { return; }
-  let ci4 = idx % ci4n; let pos = idx / ci4n; let hw = L.hi * L.wi; let b = pos / hw; let r = pos % hw; let yi = r / L.wi; let xi = r % L.wi;
-  let pad = (L.ks - 1u) / 2u; var a = vec4<f32>(0.0);
+  let ci4n = L.cin / 4u; let co4n = L.cout / 4u; let nseg = L.wi / ${PX}u; let total = D.B * L.hi * nseg * ci4n; if (idx >= total) { return; }
+  let ci4 = idx % ci4n; let sg = idx / ci4n; let row = sg / nseg; let xs = (sg % nseg) * ${PX}u; let b = row / L.hi; let yi = row % L.hi;
+  let pad = (L.ks - 1u) / 2u;
+${rep(p => `  var a${p} = vec4<f32>(0.0);`)}
   for (var ty = 0u; ty < L.ks; ty = ty + 1u) {
     let ny = i32(yi + pad) - i32(ty); if (ny < 0) { continue; } if (u32(ny) % L.s != 0u) { continue; } let yo = u32(ny) / L.s; if (yo >= L.ho) { continue; }
+    let rb = (b * L.ho + yo) * L.wo;
     for (var tx = 0u; tx < L.ks; tx = tx + 1u) {
-      let nx = i32(xi + pad) - i32(tx); if (nx < 0) { continue; } if (u32(nx) % L.s != 0u) { continue; } let xo = u32(nx) / L.s; if (xo >= L.wo) { continue; }
-      let db = ((b * L.ho + yo) * L.wo + xo) * co4n;
+${rep(p => `      let n${p} = i32(xs + ${p}u + pad) - i32(tx); let u${p} = u32(max(n${p}, 0)); let v${p} = n${p} >= 0 && (u${p} % L.s) == 0u && (u${p} / L.s) < L.wo; let f${p} = select(0.0, 1.0, v${p}); let d${p} = (rb + select(0u, u${p} / L.s, v${p})) * co4n;`)}
       let wb = L.woff / 4u + ((ty * L.ks + tx) * L.cin + ci4 * 4u) * co4n;
       for (var c = 0u; c < co4n; c = c + 1u) {
-        let d = DY[db + c];
-        a = a + vec4<f32>(dot(d, Wt[wb + c]), dot(d, Wt[wb + co4n + c]), dot(d, Wt[wb + 2u * co4n + c]), dot(d, Wt[wb + 3u * co4n + c]));
+        let w0 = Wt[wb + c]; let w1 = Wt[wb + co4n + c]; let w2 = Wt[wb + 2u * co4n + c]; let w3 = Wt[wb + 3u * co4n + c];
+${rep(p => `        { let d = DY[d${p} + c] * f${p}; a${p} = a${p} + vec4<f32>(dot(d, w0), dot(d, w1), dot(d, w2), dot(d, w3)); }`)}
       }
     }
   }
-  ${acc ? 'DX[idx] = DX[idx] + a;' : 'DX[idx] = a;'}
+  let ob = (row * L.wi + xs) * ci4n + ci4;
+${rep(p => acc ? `  DX[ob + ${p}u * ci4n] = DX[ob + ${p}u * ci4n] + a${p};` : `  DX[ob + ${p}u * ci4n] = a${p};`)}
 }`;
 }
-function kConvW() {          // 对权重求导：按位置分块（每块 256 个位置）先求部分和
-  return U_D + CV + sb(2, 'X', false, 'f32') + sb(3, 'DY') + sb(4, 'PT', true) + MAIN + ` {
-  let co4n = L.cout / 4u; let K = L.ks * L.ks * L.cin; let t = gid.x; let k = t / co4n; let co4 = t % co4n; if (k > K) { return; }
-  let ch = gid.y; let P = D.B * L.ho * L.wo; let p0 = ch * ${PCH}u; let p1 = min(P, p0 + ${PCH}u); var acc = vec4<f32>(0.0);
-  if (k == K) { for (var p = p0; p < p1; p = p + 1u) { acc = acc + DY[p * co4n + co4]; } }
-  else {
-    let tap = k / L.cin; let ci = k % L.cin; let ty = tap / L.ks; let tx = tap % L.ks; let pad = (L.ks - 1u) / 2u; let hw = L.ho * L.wo;
-    for (var p = p0; p < p1; p = p + 1u) {
-      let b = p / hw; let r = p % hw; let yi = i32((r / L.wo) * L.s + ty) - i32(pad); let xi = i32((r % L.wo) * L.s + tx) - i32(pad);
-      if (yi < 0 || yi >= i32(L.hi) || xi < 0 || xi >= i32(L.wi)) { continue; }
-      acc = acc + X[((b * L.hi + u32(yi)) * L.wi + u32(xi)) * L.cin + ci] * DY[p * co4n + co4];
-    }
+function kConvW() {          // 对权重求导：每个线程算 4 个输入通道 × 4 个输出通道的一小块；按位置分块（每块 256 个位置）先求部分和
+  return U_D + CV + sb(2, 'X') + sb(3, 'DY') + sb(4, 'PT', true) + MAIN + ` {
+  let ci4n = L.cin / 4u; let co4n = L.cout / 4u; let taps = L.ks * L.ks; let nb = taps * ci4n * co4n; let t = gid.x; if (t >= nb + co4n) { return; }
+  let K = taps * L.cin; let ch = gid.y; let P = D.B * L.ho * L.wo; let p0 = ch * ${PCH}u; let p1 = min(P, p0 + ${PCH}u);
+  if (t >= nb) { let co4 = t - nb; var s = vec4<f32>(0.0); for (var p = p0; p < p1; p = p + 1u) { s = s + DY[p * co4n + co4]; } PT[(ch * (K + 1u) + K) * co4n + co4] = s; return; }
+  let co4 = t % co4n; let r = t / co4n; let ci4 = r % ci4n; let tap = r / ci4n; let ty = tap / L.ks; let tx = tap % L.ks; let pad = (L.ks - 1u) / 2u; let hw = L.ho * L.wo;
+  var a0 = vec4<f32>(0.0); var a1 = vec4<f32>(0.0); var a2 = vec4<f32>(0.0); var a3 = vec4<f32>(0.0);
+  for (var p = p0; p < p1; p = p + 1u) {
+    let b = p / hw; let q = p % hw; let yi = i32((q / L.wo) * L.s + ty) - i32(pad); let xi = i32((q % L.wo) * L.s + tx) - i32(pad);
+    if (yi < 0 || yi >= i32(L.hi) || xi < 0 || xi >= i32(L.wi)) { continue; }
+    let x = X[((b * L.hi + u32(yi)) * L.wi + u32(xi)) * ci4n + ci4]; let d = DY[p * co4n + co4];
+    a0 = a0 + x.x * d; a1 = a1 + x.y * d; a2 = a2 + x.z * d; a3 = a3 + x.w * d;
   }
-  PT[(ch * (K + 1u) + k) * co4n + co4] = acc;
+  let base = (ch * (K + 1u) + tap * L.cin + ci4 * 4u) * co4n + co4;
+  PT[base] = a0; PT[base + co4n] = a1; PT[base + 2u * co4n] = a2; PT[base + 3u * co4n] = a3;
 }`;
 }
 function kConvR() {          // 部分和相加，写进梯度（权重和偏置在布局里连续）
@@ -205,9 +211,12 @@ function kSample() {         // 下棋：GPU 上按温度采样（或取最大�
   `var<workgroup> pick: u32;
 @compute @workgroup_size(256) fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let b = wg.x; if (b >= D.B) { return; } let base = b * ${N0 * 12}u; let mb = b * ${MW}u;
-  var m = -3.0e38; var mi = 0xffffffffu;
-  for (var a = li; a < ${NA}u; a = a + 256u) { if (bit(mb, a)) { let l = lg(base, a); if (l > m) { m = l; mi = a; } } }
+  var m = -3.0e38; var mi = 0xffffffffu; var mn = -3.0e38; var mni = 0xffffffffu; var pl = -3.0e38; var pli = 0xffffffffu;
+  for (var a = li; a < ${NA}u; a = a + 256u) { if (bit(mb, a)) { let l = lg(base, a); if (l > m) { m = l; mi = a; }
+    if (a % ${NK}u == 8u) { if (l > pl) { pl = l; pli = a; } } else { if (l > mn) { mn = l; mni = a; } } } }
   rv[li] = m; ri[li] = mi; redMax(li); let M = rv[0]; let am = ri[0]; workgroupBarrier();
+  rv[li] = mn; ri[li] = mni; redMax(li); let amn = ri[0]; workgroupBarrier();
+  rv[li] = pl; ri[li] = pli; redMax(li); let PL = rv[0]; let apl = ri[0]; workgroupBarrier();
   var s = 0.0; for (var a = li; a < ${NA}u; a = a + 256u) { if (bit(mb, a)) { s = s + exp(lg(base, a) - M); } }
   rv[li] = s; redSum(li); let lse = M + log(rv[0]); workgroupBarrier();
   let T = max(LP.temp, 0.01); let CH = ${Math.ceil(NA / 256)}u; let a0 = li * CH; let a1 = min(a0 + CH, ${NA}u);
@@ -220,7 +229,10 @@ function kSample() {         // 下棋：GPU 上按温度采样（或取最大�
     var sel = am; let c0 = ch * CH; let c1 = min(c0 + CH, ${NA}u); var last = am;
     for (var a = c0; a < c1; a = a + 1u) { if (bit(mb, a)) { last = a; acc = acc + exp((lg(base, a) - M) / T); if (acc > tg) { sel = a; break; } } }
     if (sel == am && acc <= tg) { sel = last; }
-    if (LP.mode == 1u || am == 0xffffffffu) { sel = am; }
+    if (LP.mode == 1u || am == 0xffffffffu) {      // 取最大：先决定动不动（“不动”的概率过一半才停手），再在走法里挑最好的一步
+      sel = am;
+      if (apl != 0xffffffffu && (amn == 0xffffffffu || exp(PL - lse) >= 0.5)) { sel = apl; } else if (amn != 0xffffffffu) { sel = amn; }
+    }
     pick = sel;
   }
   workgroupBarrier();
@@ -311,10 +323,10 @@ class Engine {
       const bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })) });
       list.push({ pipe, bg, grid });
     };
-    const convF = (list, t, Xb, Yb, o, Wb) => op(list, kConvF(!!o.res, !!o.relu), [this.uD, t.u, Xb, Wb, ...(o.res ? [o.res] : []), Yb], (b) => g2(ceil(b * t.ho * t.ho * t.cout / 4, 64)));
-    const convB = (list, t, DYb, DXb, acc) => op(list, kConvB(!!acc), [this.uD, t.u, DYb, this.W, DXb], (b) => g2(ceil(b * t.hi * t.hi * t.cin / 4, 64)));
+    const convF = (list, t, Xb, Yb, o, Wb) => op(list, kConvF(!!o.res, !!o.relu), [this.uD, t.u, Xb, Wb, ...(o.res ? [o.res] : []), Yb], (b) => g2(ceil(b * t.ho * (t.ho / PX) * t.cout / 4, 64)));
+    const convB = (list, t, DYb, DXb, acc) => op(list, kConvB(!!acc), [this.uD, t.u, DYb, this.W, DXb], (b) => g2(ceil(b * t.hi * (t.hi / PX) * t.cin / 4, 64)));
     const convW = async (list, t, Xb, DYb) => {
-      await op(list, kConvW(), [this.uD, t.u, Xb, DYb, this.PT], (b) => [ceil((t.K + 1) * t.cout / 4, 64), ceil(b * t.ho * t.ho, PCH)]);
+      await op(list, kConvW(), [this.uD, t.u, Xb, DYb, this.PT], (b) => [ceil((t.ks * t.ks * t.cin / 4 + 1) * t.cout / 4, 64), ceil(b * t.ho * t.ho, PCH)]);
       await op(list, kConvR(), [this.uD, t.u, this.PT, this.G], () => g2(ceil((t.K + 1) * t.cout / 4, 64)));
     };
     const denseF = (list, t, Xb, Yb, Wb) => op(list, kDenseF(), [this.uD, t.u, Xb, Wb, Yb], (b) => g2(ceil(b * t.O, 64)));
@@ -387,10 +399,10 @@ class Engine {
     const SA = []; await op(SA, kValue(false), [this.uD, this.uL, this.zv, this.SI, this.V], (b) => [ceil(b, 64), 1]); await op(SA, kSample(), [this.uD, this.uL, this.LG, this.MK, this.SI, this.V, this.OUT], (b) => [b, 1]);
     this.lists = { FW, FE, FO, H, T, O, EV, SA };
   }
-  _run(lists, B) {
+  _run(lists, B, copy) {
     const enc = this.dev.createCommandEncoder(), pass = enc.beginComputePass();
     for (const list of lists) for (const o of list) { const [x, y] = o.grid(B); if (x <= 0) continue; pass.setPipeline(o.pipe); pass.setBindGroup(0, o.bg); pass.dispatchWorkgroups(x, y); }
-    pass.end(); this.dev.queue.submit([enc.finish()]);
+    pass.end(); if (copy) enc.copyBufferToBuffer(copy[0], 0, copy[1], 0, copy[2]); this.dev.queue.submit([enc.finish()]);
   }
   _setB(B) { if (B < 1 || B > this.Bcap) throw Error('批大小超出范围：' + B); this.dev.queue.writeBuffer(this.uD, 0, new Uint32Array([B, 0, 0, 0])); }
   _setL(mode, denom, eps, vcoef, temp) { const a = new ArrayBuffer(32), u = new Uint32Array(a), f = new Float32Array(a); u[0] = mode; f[4] = denom; f[5] = eps; f[6] = vcoef; f[7] = temp; this.dev.queue.writeBuffer(this.uL, 0, a); }
@@ -418,9 +430,17 @@ class Engine {
   // 评估一批（平均权重）：返回每个样本 [−logp, 是否猜中, 是否裁剪, 价值平方误差]
   async evalBatch(bt, wsel) { const B = bt.B; this.upload(bt); this._setB(B); this._setL(0, B, 0.2, 1, 1); this._run([this.lists[wsel === 'W' ? 'FW' : 'FE'], this.lists.EV], B); return this._read(this.ST, B * 4); }
   // 下棋：返回 Float32Array(B*4)：[动作, log 概率, 价值, 0]。argmax=1 取最大
-  async act(bt, wsel, argmax, temp) {
-    const B = bt.B; this.upload(bt); this._setB(B); this._setL(argmax ? 1 : 0, B, 0.2, 1, temp || 1);
-    this._run([this.lists[wsel === 'W' ? 'FW' : wsel === 'O' ? 'FO' : 'FE'], this.lists.SA], B); return this._read(this.OUT, B * 4);
+  async act(bt, wsel, argmax, temp) { return (await this.act2(bt, wsel, argmax, null, null, 0, temp))[0]; }
+  // 两批一起下（比如自己和对手用不同的权重）：两次计算一起提交，只等一次 GPU 回读
+  async act2(btA, wA, argA, btB, wB, argB, temp) {
+    const one = (bt, w, arg) => {
+      const B = bt.B, bytes = B * 16, st = this.dev.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      this.upload(bt); this._setB(B); this._setL(arg ? 1 : 0, B, 0.2, 1, temp || 1);
+      this._run([this.lists[w === 'W' ? 'FW' : w === 'O' ? 'FO' : 'FE'], this.lists.SA], B, [this.OUT, st, bytes]); return st;
+    };
+    const sts = [one(btA, wA, argA)]; if (btB) sts.push(one(btB, wB, argB));
+    await Promise.all(sts.map(st => st.mapAsync(GPUMapMode.READ)));
+    return sts.map(st => { const out = new Float32Array(st.getMappedRange().slice(0)); st.unmap(); st.destroy(); return out; });
   }
   _wbuf(k) { return k === 'W' ? this.W : k === 'E' ? this.WE : k === 'O' ? this.WO : k === 'M1' ? this.M1 : k === 'M2' ? this.M2 : this.G; }
   setWeights(k, f) { if (f.length !== this.n) throw Error('权重大小不对：' + f.length + ' / ' + this.n); this.dev.queue.writeBuffer(this._wbuf(k), 0, f.buffer, f.byteOffset, this.n * 4); }

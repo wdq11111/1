@@ -32,7 +32,7 @@ async function newGame() {
     const acts = [-1, -1], ai = [0, 1].filter(p => ag[p]);
     if (ai.length) {
       const bt = newBatch(ai.length); ai.forEach((p, i) => { ag[p].update(g); ag[p].mask(g, bt.mk, i * MW); ag[p].write(g, bt.x, i * N * NC); });
-      const out = await APP.withEng(() => APP.getEng().act(bt, 'E', 1, 1));
+      const out = await APP.withEngHi(() => APP.getEng().act(bt, 'E', 1, 1));
       ai.forEach((p, i) => { acts[p] = out[i * 4] | 0; lastV[p] = out[i * 4 + 2]; });
     }
     for (let p = 0; p < 2; p++) if (bots[p]) { GIO.updateMemF(g, p, bots[p].mem); const a = bots[p].bot.act(bots[p].st, g, p, bots[p].mem, rng); if (a >= 0) { const d = GIO.decodeAction(g.W, a); acts[p] = encodeMove(g.W, d.s, d.e, d.f); } }

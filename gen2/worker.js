@@ -92,12 +92,12 @@ class Sampler {
 let bc = null, val = null;
 
 // ---------- 对局（自我对弈 / 评估） ----------
-const MAXT = 1200;
+const MAXT = 1000, RL_MAXT = 800;     // 自我对弈 400 回合、评估 500 回合还没分出胜负就算平（人类对局 90% 在 290 回合内结束）
 let pending = null, nid = 0;
 function askActs(L, O) { return new Promise((res) => { pending = res; const tr = []; for (const b of [L, O]) if (b) tr.push(b.x.buffer, b.mk.buffer, b.si.buffer); post({ type: 'need', nid: ++nid, L, O }, tr); }); }
 function mapBase(recs, r) { const R0 = recs[Math.floor(r() * recs.length)]; return transformRec(R0, Math.floor(r() * 8)); }
-function newLive(base, lside, oppKind, r) {
-  const g = new Game(base), q = 1 - lside, L = { base, g, ls: lside, opp: oppKind, ag: [null, null], T: 0,
+function newLive(base, lside, oppKind, r, maxT) {
+  const g = new Game(base), q = 1 - lside, L = { base, g, ls: lside, opp: oppKind, ag: [null, null], T: 0, maxT: maxT || MAXT,
     acts: new Int16Array(MAXT * 2).fill(-1), lp: new Float32Array(MAXT), v: new Float32Array(MAXT), phi: new Float32Array(MAXT), triv: new Uint8Array(MAXT) };
   L.ag[lside] = new Agent(g, lside);
   if (oppKind === 'bot') { L.bot = self.GBOT.create(); L.bst = L.bot.newState(); L.bmem = self.GIO.newMem(g.n); L.brng = mulberry32((r() * 2 ** 31) | 0); }
@@ -124,7 +124,7 @@ async function tickAll(lives, mode) {
     L.T = g.turn;
   }
 }
-function finished(L) { return L.g.alive <= 1 || L.g.turn >= MAXT; }
+function finished(L) { return L.g.alive <= 1 || L.g.turn >= L.maxT; }
 function resultOf(L) { const w = L.g.winner(); return w < 0 ? 0 : w === L.ls ? 1 : -1; }
 
 // 自我对弈：一直保持 G 局在下，凑够 target 局下完就交这一轮
@@ -133,7 +133,7 @@ async function rlRound(o) {
   const r = RL.rng, G = o.G || 64; RL.done = [];
   const t0 = Date.now(); let ticks = 0;
   while (RL.done.length < o.target) {
-    while (RL.lives.length < G) RL.lives.push(newLive(mapBase(TRAIN, r), r() < 0.5 ? 0 : 1, o.opp, r));
+    while (RL.lives.length < G) RL.lives.push(newLive(mapBase(TRAIN, r), r() < 0.5 ? 0 : 1, o.opp, r, RL_MAXT));
     await tickAll(RL.lives, 'rl'); ticks++;
     const still = [];
     for (const L of RL.lives) { if (finished(L)) RL.done.push(L); else still.push(L); }
@@ -144,7 +144,8 @@ async function rlRound(o) {
   const lam = o.lambda == null ? 0.9 : o.lambda, all = [];
   let wins = 0, losses = 0, len = 0, danger = 0, nd = 0;
   for (const L of RL.done) {
-    const T = L.T, R = resultOf(L); if (R > 0) wins++; else if (R < 0) losses++; len += T;
+    const T = L.T, R0 = resultOf(L); if (R0 > 0) wins++; else if (R0 < 0) losses++; len += T;
+    const R = R0 !== 0 || L.g.alive <= 1 ? R0 : 0.5 * Math.max(-1, Math.min(1, potential(L.g, L.ls)));
     L.adv = new Float32Array(T); L.ret = new Float32Array(T); let A = 0;
     for (let t = T - 1; t >= 0; t--) {
       const rew = t === T - 1 ? R - L.phi[t] : L.phi[t + 1] - L.phi[t], vn = t === T - 1 ? 0 : L.v[t + 1], d = rew + vn - L.v[t];
