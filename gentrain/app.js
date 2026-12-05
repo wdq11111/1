@@ -65,7 +65,7 @@ async function makeEngine(cfg, bs) {
 }
 async function newModel(cfg) {
   await makeEngine(cfg, batchSize());
-  T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; refreshStats(); drawChart();
+  T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.nEma = 0; refreshStats(); drawChart();     // nEma = 0：新训练头几个读数直接取均值，曲线不从 0 爬起
 }
 async function ensureCapacity(bs) {          // 批大小比引擎容量大：带着权重和 Adam 重建
   if (T.eng && T.eng.Bcap >= bs) return;
@@ -295,7 +295,7 @@ async function onResume(automatic) {
     await makeEngine(pw.cfg, batchSize()); T.eng.setWeights(pw.weights);
     let adamOk = false; if (c.adam) { try { T.eng.setAdam(c.adam); adamOk = true; } catch (e) { log('Adam 动量没能恢复：' + (e.message || e)); } }
     if (c.ema) { try { T.eng.setEma(c.ema); } catch (e) { log('平均权重没能恢复，从当前权重重新开始平均：' + (e.message || e)); } }
-    T.step = c.step || 0; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.ema = T.hist.length ? T.hist[T.hist.length - 1].l : null;
+    T.step = c.step || 0; T.samples = c.samples || 0; T.hist = c.hist || []; T.valHist = c.valHist || []; T.ema = T.hist.length ? T.hist[T.hist.length - 1].l : null; T.nEma = 1e9;     // 续跑：平滑从存档里的最后一个值接着走（nEma 大 → 不会因“刚开始”而跳一下）
     if (pw.cfg.name in GEngine.PRESETS) $('preset').value = pw.cfg.name; showModelInfo();
     if (pw.arch && pw.arch !== GD.archOf(pw.cfg)) log('提示：这是旧版（v1）权重，能载入，但效果会和原来略有不同。');
     log('已从存档恢复到第 ' + T.step + ' 步（' + pw.cfg.name + (adamOk ? '，含 Adam 动量' : '，没有 Adam 动量') + (c.ver ? '，存档版本 ' + c.ver : '，v14 或更早的存档') + '）');
@@ -371,7 +371,7 @@ async function onExport() {
 async function onImport(ev) {
   const f = ev.target.files[0]; if (!f) return; setBusy(true);
   try { const pw = GD.parseWeights(await f.text()); await makeEngine(pw.cfg, batchSize()); T.eng.setWeights(pw.weights);
-    T.step = pw.meta.step || 0; T.samples = pw.meta.samples || 0; T.hist = []; T.valHist = []; T.ema = null;
+    T.step = pw.meta.step || 0; T.samples = pw.meta.samples || 0; T.hist = []; T.valHist = []; T.ema = null; T.nEma = 0;
     if (pw.cfg.name in GEngine.PRESETS) $('preset').value = pw.cfg.name; showModelInfo();
     log('已导入权重：' + f.name + '（' + pw.cfg.name + '，第 ' + T.step + ' 步）。可以对局测试；要接着训练，先“存到本机”再“从存档继续”。'); refreshStats(); drawChart(); }
   catch (e) { log('✖ 导入失败：' + (e.message || e)); }
@@ -412,7 +412,7 @@ function drawChart() {
 async function main() {
   for (const k of ['gio_backend', 'gio_v13_speed', 'gio_v13_recovery', 'gio_load_cached']) { try { localStorage.removeItem(k); } catch (e) {} }   // v13/v14 的旧设置，已不再使用
   for (const id of SETTING_IDS) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); });
-  const ui = lsGet('gio_ui'); if (ui && !/^v1[6-9]$/.test(ui.ver || '')) delete ui.preset;      // 从 v15 或更早升级：用新的默认模型
+  const ui = lsGet('gio_ui'); if (ui && !/^v(1[6-9]|2\d)$/.test(ui.ver || '')) delete ui.preset;      // 从 v15 或更早升级：用新的默认模型
   applySettings(ui);
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
   $('btnTrain').onclick = onTrain; $('btnResume').onclick = () => onResume(false); $('btnBench').onclick = onBench;
