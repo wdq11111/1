@@ -200,13 +200,13 @@ async function onPK() {
 // ---------- 自我对弈强化学习（PPO，和训练页同一套算法）----------
 // 训练的是“模型 A”。起点可以是导入的模型 A、训练页的本机存档、或者这里上次自我对弈的存档（每轮自动存）。
 const RLV = { running: false, stop: false, ref: null, refStep: 0, refName: '', round: 0, step: 0, evalHist: [], refEng: null, wake: null };
-const BOT = GBOT.create(), RL_IDS = ['rlFrom', 'rlGames', 'rlSteps', 'rlLr', 'rlBs', 'rlHuman', 'rlTemp', 'rlTick', 'rlEvalEvery', 'rlEvalGames', 'rlOpp', 'rlBotMoves', 'rlAlgo', 'rlLambda'];
+const BOT = GBOT.create(), RL_IDS = ['rlFrom', 'rlGames', 'rlSteps', 'rlLr', 'rlBs', 'rlHuman', 'rlTemp', 'rlTick', 'rlEvalEvery', 'rlEvalGames', 'rlOpp', 'rlBotMoves', 'rlAlgo', 'rlLambda', 'rlDefend'];
 const RL_EVAL_TEMP = 0.5, RL_EVAL_SEED = 4242;
 function rlCfg() {
   const g = (id, d, lo, hi) => { const x = parseFloat($(id).value); return isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
   return { games: Math.round(g('rlGames', 32, 2, 256)), steps: Math.round(g('rlSteps', 100, 0, 5000)), lr: g('rlLr', 1e-4, 1e-6, 1e-2), bs: Math.round(g('rlBs', 64, 16, 256)),
     human: g('rlHuman', 0.5, 0, 1), temp: g('rlTemp', 1, 0, 3), maxTick: Math.round(g('rlTick', 1000, 100, 5000)), evalEvery: Math.round(g('rlEvalEvery', 5, 1, 1000)),
-    evalGames: Math.round(g('rlEvalGames', 32, 2, 256)), opp: $('rlOpp').value, learnBot: $('rlBotMoves').value === '1', algo: $('rlAlgo').value === 'win' ? 'win' : 'ppo', lambda: g('rlLambda', 0.95, 0, 1) };
+    evalGames: Math.round(g('rlEvalGames', 32, 2, 256)), opp: $('rlOpp').value, learnBot: $('rlBotMoves').value === '1', algo: $('rlAlgo').value === 'win' ? 'win' : 'ppo', lambda: g('rlLambda', 0.95, 0, 1), defend: g('rlDefend', 0.5, 0, 5) };
 }
 const rlRate = (e) => e.win + e.lose ? Math.round(100 * e.win / (e.win + e.lose)) + '%' : '–';
 function rlStatus(extra) {
@@ -272,7 +272,7 @@ async function onRL() {
   const realMaps = $('mapSrc').value !== 'random' && V.maps.length > 0;
   const human = realMaps && c.human > 0 ? new GD.Sampler(V.maps, { pSample: 0.3, poolSize: 256, maxTake: 96, loserW: 0.5, seed: Date.now() & 0xffff, feat }) : null;
   const prog = async () => { while (document.hidden && !RLV.stop) await sleep(500); await yieldNow(); };
-  log('开始自我对弈（' + (c.algo === 'ppo' ? 'PPO' : '只学赢家的走法') + '）：起点 ' + RLV.refName + '；每轮 ' + c.games + ' 局（对手：' + ({ self: '自己', bot: '规则 bot', mix: '一半自己、一半规则 bot' }[c.opp] || '自己') + '，温度 ' + c.temp + '）→ 训练 ' + c.steps + ' 步（批 ' + c.bs + '，学习率 ' + lr.toPrecision(2) + (human ? '，约 ' + Math.round(c.human * 100) + '% 的批来自人类数据' : '，没有人类数据（随机地图）') + '）；每 ' + c.evalEvery + ' 轮评估一次');
+  log('开始自我对弈（' + (c.algo === 'ppo' ? 'PPO' : '只学赢家的走法') + '）：起点 ' + RLV.refName + '；每轮 ' + c.games + ' 局（对手：' + ({ self: '自己', bot: '规则 bot', mix: '一半自己、一半规则 bot' }[c.opp] || '自己') + '，温度 ' + c.temp + (c.algo === 'ppo' && c.defend > 0 ? '，守家权重 ' + c.defend : '') + '）→ 训练 ' + c.steps + ' 步（批 ' + c.bs + '，学习率 ' + lr.toPrecision(2) + (human ? '，约 ' + Math.round(c.human * 100) + '% 的批来自人类数据' : '，没有人类数据（随机地图）') + '）；每 ' + c.evalEvery + ' 轮评估一次');
   try {
     while (!RLV.stop) {
       const round = RLV.round + 1, t0 = performance.now(), maps = realMaps ? V.maps : Array.from({ length: c.games }, (_, i) => randomMap(GEngine.mulberry32((Date.now() & 0xfffff) + i * 7919)));
@@ -283,7 +283,7 @@ async function onRL() {
       if (RLV.stop) break;
       const t1 = performance.now(); let nTrain = 0, clipN = 0, ppoN = 0, advMsg = '', lossSum = 0, lossN = 0;
       const ppo = c.algo === 'ppo';
-      if (ppo && recs.length) { const st = GD.computeAdvantages(recs, c.lambda); advMsg = '｜PPO：' + st.n + ' 步有优势值'; }
+      if (ppo && recs.length) { const st = GD.computeAdvantages(recs, c.lambda, c.defend); advMsg = '｜PPO：' + st.n + ' 步有优势值，其中 ' + (100 * st.danger).toFixed(1) + '% 的步王城受威胁' + (c.defend > 0 ? '（守家权重 ' + c.defend + '）' : ''); }
       if (recs.length && c.steps > 0) {
         const sp = new GD.Sampler(recs, ppo ? { pSample: 0.5, poolSize: 64, maxTake: 48, seed: (round * 7919) & 0xffff, feat, ppo: true, learnBotWin: c.learnBot } : { pSample: 0.3, poolSize: 64, maxTake: 48, loserW: 0, seed: (round * 7919) & 0xffff, feat });
         const take = (m) => { if (!m || !(m.steps > 0)) return; clipN += m.clipN || 0; ppoN += m.ppoN || 0; lossSum += m.pol * m.steps; lossN += m.steps; };
