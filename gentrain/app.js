@@ -1,12 +1,12 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v21';
+const VERSION = 'v22';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
 const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 4096, MB = 1048576;     // 验证 4096 个局面：前 2048 个和 v10 起同一套
-const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vBack'];
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vRead', 'vBack'];
 const editedSettings = new Set();
 let restarting = false, wakeLock = null, wdTimer = null;
 
@@ -28,8 +28,9 @@ function refreshButtons() {
 function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.ver = VERSION; return o; }
 function applySettings(o) {
   if (!o) return;
+  if (o.ver === 'v21') { o = Object.assign({}, o); delete o.vBack; }      // v21 的“价值回传进主干”默认是 1；v22 起默认 0（价值不再影响策略主干）
   for (const k of SETTING_IDS) if (o[k] != null && o[k] !== '') { if (k === 'preset' && !(o[k] in GEngine.PRESETS)) continue; $(k).value = o[k]; }
-  showModelInfo();
+  showModelInfo(); applyValueCfg();      // 续跑时设置在建好引擎之后才恢复，这里同步一下
 }
 const batchSize = () => Math.max(16, Math.min(256, parseInt($('bs').value) || 64));
 const currentCfg = () => { const k = $('preset').value; return Object.assign({ name: k }, GEngine.PRESETS[k]); };
@@ -55,12 +56,15 @@ function envInfo() {
   $('env').innerHTML = rows.map(r => '<div><b>' + r[0] + '</b>：' + esc(r[1]) + '</div>').join('');
 }
 function disposeEngine() { if (T.eng) { T.eng.destroy(); T.eng = null; } }
+// 价值头设置 → 引擎。vRead：价值头读主干特征的强度（0 = 只读兵力/地盘/回合等全局量）；vBack：价值梯度回传进主干的比例；vW：价值损失权重
+function valueCfg() { const g = (id, d) => { const x = parseFloat($(id).value); return isFinite(x) && x >= 0 ? x : d; }; return { vw: g('vW', 1), vb: g('vBack', 0), vp: g('vRead', 0) }; }
+function applyValueCfg() { if (!T.eng) return; const c = valueCfg(); T.eng.setValueCfg(c.vw, c.vb, c.vp); }
 async function makeEngine(cfg, bs) {
   disposeEngine();
   const cap = Math.max(bs, VAL_BS), mem = GEngine.memEstimate(cfg, cap);
   if (mem > 1100 * MB) throw Error('这个模型在批 ' + bs + ' 时需要约 ' + (mem / MB).toFixed(0) + ' MB GPU 缓冲，太大了，请减小批大小');
   const t0 = performance.now();
-  T.eng = await GEngine.Engine.create(T.dev, cfg, cap); T.cfg = GD.cleanCfg(cfg);
+  T.eng = await GEngine.Engine.create(T.dev, cfg, cap); T.cfg = GD.cleanCfg(cfg); applyValueCfg();
   log('建好模型 ' + cfg.name + '：参数 ' + T.eng.n + '，GPU 缓冲 ' + (T.eng.bytes / MB).toFixed(0) + ' MB，用时 ' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒');
 }
 async function newModel(cfg) {
@@ -199,7 +203,7 @@ function onMetrics(m) {
   if (m.bad > 0) { T.bad = (T.bad || 0) + m.bad; log('⚠ 有 ' + m.bad + ' 步出现 NaN/Inf，GPU 跳过了这些步的更新'); if (T.bad > 16) throw Error('反复出现 NaN/Inf'); }
   // 损失曲线按约 150 步平滑（每批只来自一种地图尺寸，批与批之间损失本来就差得多，平滑太少看起来像大起大落）
   if (m.steps > 0) { T.nEma = (T.nEma || 0) + 1; const a = Math.max(1 - Math.exp(-m.steps / 150), 1 / T.nEma);
-    T.ema = T.ema == null ? m.pol : T.ema + a * (m.pol - T.ema); T.lastGn = m.gnorm; T.hist.push({ s: T.step, l: T.ema });
+    T.ema = T.ema == null ? m.pol : T.ema + a * (m.pol - T.ema); T.lastGn = m.gnorm; T.lastGnV = m.gnV; T.hist.push({ s: T.step, l: T.ema });
     const up = (k, x) => { if (isFinite(x)) T[k] = T[k] == null ? x : T[k] + a * (x - T[k]); }; up('vlEma', m.val); up('actEma', m.act); up('absVEma', m.absV);     // 价值头：训练损失(MSE)、d1 活跃比例、平均 |v|
     if (T.hist.length > 3000) T.hist.shift(); }
 }
@@ -224,7 +228,7 @@ async function trainLoop() {
   try {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
-    const vW = parseFloat($('vW').value), vB = parseFloat($('vBack').value); T.eng.setValueCfg(vW, vB);       // 重建过引擎也要重新设
+    applyValueCfg(); const vc = valueCfg();       // 重建过引擎也要重新设
     const feat = !!T.cfg.feat;
     // 同时推进 256 局；每局最多取 96 个样本就换一局（随机起点），对局阶段的分布从头到尾保持不变，和验证集接近
     const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
@@ -233,6 +237,7 @@ async function trainLoop() {
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');
     const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
     log('开始训练：' + T.cfg.name + '（' + T.eng.n + ' 参数），批 ' + bs + '，学习率 ' + lrBase.toPrecision(3) + '，从第 ' + T.step + ' 步到第 ' + total + ' 步');
+    log('价值头：' + (vc.vp > 0 ? '读主干特征 ×' + vc.vp + '，回传进主干 ×' + vc.vb : '只读全局量（兵力、地盘、回合、城数），不读主干特征，策略主干完全不受价值影响') + '；价值损失权重 ' + vc.vw + '；价值头和策略各自裁剪梯度');
     tStart = performance.now(); let tPrev = tStart, sPrev = T.step, lastCk = tStart, tSample = 0, tEnc = 0, tWin = tStart, wStep = T.step;
     T.spsEma = 0;
     while (T.running && T.step < total) {
@@ -252,7 +257,7 @@ async function trainLoop() {
       }
       if (T.step % 400 === 0) {
         const now = performance.now(), n = T.step - wStep;
-        log('第 ' + T.step + ' 步 | 损失 ' + fmt(T.ema) + ' | 价值损失 ' + fmt(T.vlEma) + '（d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，|v| ' + fmt(T.absVEma, 2) + '）| 梯度范数 ' + fmt(T.lastGn, 2) + ' | 每步 ' + ((now - tWin) / n).toFixed(1) + ' ms，其中 CPU 采样 ' + (tSample / n).toFixed(1) + ' ms、录命令 ' + (tEnc / n).toFixed(1) + ' ms（其余是等 GPU、验证和存档）');
+        log('第 ' + T.step + ' 步 | 损失 ' + fmt(T.ema) + ' | 价值损失 ' + fmt(T.vlEma) + '（d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，|v| ' + fmt(T.absVEma, 2) + '）| 梯度范数 ' + fmt(T.lastGn, 2) + '（价值头 ' + fmt(T.lastGnV, 2) + '）' + ' | 每步 ' + ((now - tWin) / n).toFixed(1) + ' ms，其中 CPU 采样 ' + (tSample / n).toFixed(1) + ' ms、录命令 ' + (tEnc / n).toFixed(1) + ' ms（其余是等 GPU、验证和存档）');
         tWin = now; wStep = T.step; tSample = 0; tEnc = 0;
       }
       if (performance.now() - lastCk > CKPT_MS) { heartbeat('存档'); await checkpoint(true); lastCk = performance.now(); touch(); }
@@ -367,8 +372,12 @@ async function saveFile(name, text) {
   if (dl) { await dl.save({ filename: name, data: text }); return; }
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
+function bakeValueRead(ws) {      // 导出用：价值头“读主干特征”的强度乘进 d1 的权重（文件格式不变，按 v21 的公式算出的价值和页面里一样）
+  const vp = T.eng.vp, lay = T.eng.lay, i = lay.tensors.indexOf(lay.net.d1.w); if (vp === 1 || i < 0) return ws;
+  return ws.map((w, k) => k === i ? { shape: w.shape, data: w.data.map(x => x * vp) } : w);
+}
 async function onExport() {
-  try { const snap = await T.eng.snapshot(), raw = rawBetter(), json = GD.snapToJson({ w: raw ? snap.w : snap.emaW }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: raw ? 'current' : 'ema' }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
+  try { const snap = await T.eng.snapshot(), raw = rawBetter(), json = GD.snapToJson({ w: bakeValueRead(raw ? snap.w : snap.emaW) }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: raw ? 'current' : 'ema', valueRead: T.eng.vp }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
     await saveFile(name, json); log('已导出 ' + name + '（' + (json.length / MB).toFixed(2) + ' MB）'); }
   catch (e) { log('导出没有完成：' + ((e && (e.message || e.code)) || e)); }
 }
@@ -415,7 +424,7 @@ function drawChart() {
 // ---------- 启动 ----------
 async function main() {
   for (const k of ['gio_backend', 'gio_v13_speed', 'gio_v13_recovery', 'gio_load_cached']) { try { localStorage.removeItem(k); } catch (e) {} }   // v13/v14 的旧设置，已不再使用
-  for (const id of SETTING_IDS) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); });
+  for (const id of SETTING_IDS) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); if (id === 'vW' || id === 'vRead' || id === 'vBack') applyValueCfg(); });
   const ui = lsGet('gio_ui'); if (ui && !/^v(1[6-9]|2\d)$/.test(ui.ver || '')) delete ui.preset;      // 从 v15 或更早升级：用新的默认模型
   applySettings(ui);
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
