@@ -25,18 +25,23 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 </head>
 <body><div class="wrap">
 <h1>将军训练台</h1>
-<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v25</span> · <a href="viewer/" style="color:var(--acc)">对局观看 / 录像 →</a></div>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v26</span> · <a href="viewer/" style="color:var(--acc)">对局观看 / 录像 →</a></div>
 
 <div class="card"><h2><span class="n">1</span>载入对局数据</h2>
  <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
-  <button id="btnCached" class="sec">载入缓存数据</button><label>最多载入 <input id="maxGames" type="number" value="20000" min="50" step="1000"> 局</label></div>
+  <button id="btnCached" class="sec">载入缓存数据</button><button id="btnHF" class="sec">合并公开高手数据（1.2 万局）</button><label>最多载入 <input id="maxGames" type="number" value="20000" min="50" step="1000"> 局</label></div>
  <div id="dataInfo" class="mut">还没载入。选过一次文件后会缓存在本机，以后点“载入缓存数据”即可。</div>
+ <div class="mut">公开高手数据：Hugging Face 上的 strakammm/generals_io_replays（Apache-2.0 许可），挑了双方都 ≥ 55 星、分出胜负的 12209 局。点一下就和你自己的数据合并（同一局自动去重）；不选文件、只用它训练也行。下载一次（约 30 MB）后存在本机。</div>
 </div>
 
 <div class="card"><h2><span class="n">2</span>训练</h2>
  <div class="row"><label>模型 <select id="preset">
-   <optgroup label="规则特征模型（v16，推荐）">
-    <option value="f48" selected>f48 · 48×8 块 · 39 万参数（推荐）</option>
+   <optgroup label="守家版：规则特征 + 10 个判断（v26，推荐，从头训练）">
+    <option value="f48d" selected>f48d · 48×8 块（推荐）</option>
+    <option value="f64d">f64d · 64×8 块（更强、更慢）</option>
+    <option value="f32d">f32d · 32×6 块（最快）</option></optgroup>
+   <optgroup label="规则特征模型（v16）">
+    <option value="f48">f48 · 48×8 块 · 39 万参数</option>
     <option value="f64">f64 · 64×8 块 · 68 万参数（更强、更慢）</option>
     <option value="f96">f96 · 96×10 块 · 185 万参数（最强、最慢）</option>
     <option value="f32">f32 · 32×6 块 · 14 万参数（最快）</option></optgroup>
@@ -46,7 +51,7 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
   <label>批大小 <input id="bs" type="number" value="64" min="16" max="256" step="16"></label>
   <label>总步数 <input id="total" type="number" value="30000" step="1000" min="100"></label></div>
  <div class="mut" id="modelInfo"></div>
- <div class="mut">规则特征 = 额外告诉模型：自己上两步怎么走的、对手刚才的走子、离下次全图涨兵还有几步、哪些格子能出兵、兵力对比、记住的敌方地盘和王城、到双方王城的路程。f 系列都带全局池化，需要从头训练。</div>
+ <div class="mut">规则特征 = 额外告诉模型：自己上两步怎么走的、对手刚才的走子、离下次全图涨兵还有几步、哪些格子能出兵、兵力对比、记住的敌方地盘和王城、到双方王城的路程。f 系列都带全局池化，需要从头训练。<br><b>守家版（f48d / f64d / f32d）</b>再多 10 个“判断”输入：家门口的敌军、回防路线、王城危险度、现在就能吃下的格子、城值不值得打、扩张前沿、薄弱边界、进攻路线、进攻准备度、兵力对比。模型每步都看着这些判断做决定。<br>v26 起训练数据自动做旋转/翻转（同一局变成 8 种不同局面），输家快输前 60 tick 的走法不学，自己王城有危险时高手的走法加重学（×3）。验证集不变，top-1 仍可和以前比。</div>
  <details><summary>更多设置</summary>
   <div class="row"><label>学习率（批 64 时） <input id="lr" type="number" value="0.001" step="0.0005" min="0.00005"></label>
    <label>验证间隔（步） <input id="valEvery" type="number" value="500" step="100" min="50"></label>
@@ -97,9 +102,9 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
  <details><summary>环境信息</summary><div id="env" class="mut"></div></details></div>
 </div>
-<script src="sim.js?v=25"></script>
-<script src="engine.js?v=25"></script>
-<script src="bot.js?v=25"></script>
-<script src="data.js?v=25.1"></script>
-<script src="app.js?v=25"></script>
+<script src="sim.js?v=26"></script>
+<script src="engine.js?v=26"></script>
+<script src="bot.js?v=26"></script>
+<script src="data.js?v=26"></script>
+<script src="app.js?v=26"></script>
 </body></html>
