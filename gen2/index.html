@@ -12,7 +12,7 @@
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif; color: var(--ink); background: var(--bg); -webkit-text-size-adjust: 100%; }
 @media (prefers-color-scheme: dark) { :root { --bg: #111113; --card: #1a1a1d; --line: rgba(255,255,255,.08); --ink: #ededee; --mut: #9a9aa0; --soft: #232327; --btn: #ededee; --btnInk: #111113; } }
 * { box-sizing: border-box; } body { margin: 0; }
-.wrap { max-width: 760px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px 48px; }
+.wrap { max-width: 1280px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px 48px; }
 header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
 header h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
 .ver { font-size: 12px; color: var(--mut); border: 1px solid var(--line); border-radius: 99px; padding: 2px 8px; font-variant-numeric: tabular-nums; }
@@ -36,7 +36,7 @@ header h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -.01em
 .stat .s { font-size: 12px; color: var(--mut); margin-top: 2px; }
 .verdict { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 4px 0 2px; }
 .verdict.good { color: var(--good); } .verdict.bad { color: var(--bad); }
-canvas.chart { width: 100%; height: 180px; display: block; margin-top: 14px; }
+canvas.chart { width: 100%; height: 220px; display: block; margin-top: 14px; }
 .legend { display: flex; gap: 14px; font-size: 12px; color: var(--mut); margin-top: 6px; flex-wrap: wrap; }
 .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
 .line { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
@@ -46,6 +46,15 @@ details { font-size: 13px; color: var(--mut); } summary { cursor: pointer; paddi
 pre#log { white-space: pre-wrap; font: 12px/1.55 ui-monospace, Menlo, monospace; color: var(--mut); max-height: 260px; overflow: auto; margin: 8px 0 0; }
 .link { background: none; border: 0; color: var(--mut); font: inherit; font-size: 13px; text-decoration: underline; cursor: pointer; padding: 0; }
 .hide { display: none !important; }
+/* 横版：平板横屏两栏 */
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.wcols { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; align-items: start; }
+@media (max-width: 900px) { .cols, .wcols { grid-template-columns: minmax(0, 1fr); } }
+.cols .card, .wcols .card { margin-bottom: 0; } .col { display: grid; gap: 14px; }
+.prow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.prow:first-of-type { border-top: 0; } .prow .seg button { padding: 6px 9px; } .prow .seg button:disabled { opacity: .45; cursor: default; }
+#pPreset { display: flex; margin: 10px 0 6px; } #pPreset button { flex: 1; }
+.side .ctl { margin-top: 0; } .side .ctl + .ctl { margin-top: 12px; } .side .seg { flex-wrap: wrap; }
 /* 观看 */
 .board { width: 100%; aspect-ratio: 16 / 9; display: block; border-radius: 12px; background: #0f1012; }
 .ctl { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
@@ -62,7 +71,8 @@ input[type=range] { flex: 1; min-width: 140px; accent-color: var(--ink); }
     <div class="tabs"><button id="tabTrain" class="on">训练</button><button id="tabWatch">观看</button></div>
   </header>
 
-  <section id="pTrain">
+  <section id="pTrain" class="cols">
+   <div class="col">
     <div class="card">
       <div class="hero">
         <div class="grow"><div class="label" id="phase">准备中</div><div class="big" id="status">还没开始</div></div>
@@ -80,6 +90,17 @@ input[type=range] { flex: 1; min-width: 140px; accent-color: var(--ink); }
     </div>
 
     <div class="card">
+      <div class="label">训练参数</div>
+      <div class="seg" id="pPreset"><button data-v="vfast">很快</button><button data-v="fast">快</button><button data-v="std">标准</button><button data-v="strong">强</button><button data-v="custom">自定义</button></div>
+      <div class="prow"><span>模型<br><small class="small" id="pModelNote"></small></span><div class="seg" id="pModel"><button data-v="S">小 · 44 万参数</button><button data-v="M">中 · 90 万参数</button></div></div>
+      <div class="prow"><span>模仿高手</span><div class="seg" id="pBc"><button data-v="0.1">0.1 遍</button><button data-v="0.25">0.25</button><button data-v="0.5">0.5</button><button data-v="1">1</button><button data-v="2">2</button></div></div>
+      <div class="prow"><span>自我对弈</span><div class="seg" id="pRl"><button data-v="0">不练</button><button data-v="20">20 轮</button><button data-v="50">50</button><button data-v="120">120</button><button data-v="500">500</button><button data-v="-1">不停</button></div></div>
+      <div class="prow"><span>每轮局数</span><div class="seg" id="pG"><button data-v="16">16 局</button><button data-v="32">32</button><button data-v="64">64</button></div></div>
+      <div class="small" id="pEst" style="margin-top:8px"></div>
+    </div>
+   </div>
+   <div class="col">
+    <div class="card">
       <div class="label">最近的结论</div>
       <div class="verdict" id="verdict">—</div>
       <div class="small" id="verdictWhy">开始训练后，每隔一段会自动评估一次。</div>
@@ -92,24 +113,32 @@ input[type=range] { flex: 1; min-width: 140px; accent-color: var(--ink); }
       <div class="line"><div class="t">模型<small id="modelInfo">—</small></div><button class="btn ghost" id="btnExport">导出</button><button class="btn ghost" id="btnImport">导入</button></div>
       <div class="line"><div class="t">从头开始<small>清掉本机的模型和进度（导出的文件不受影响）</small></div><button class="btn ghost" id="btnReset">重来</button></div>
     </div>
-    <details><summary>日志</summary><pre id="log"></pre></details>
+    <details class="card"><summary>日志</summary><pre id="log"></pre></details>
+   </div>
   </section>
 
-  <section id="pWatch" class="hide">
+  <section id="pWatch" class="hide wcols">
     <div class="card">
       <canvas class="board" id="board"></canvas>
-      <div class="ctl">
-        <span class="small">红方</span><div class="seg" id="side0"><button data-v="ai" class="on">AI</button><button data-v="bot">规则 bot</button></div>
-        <span class="small">蓝方</span><div class="seg" id="side1"><button data-v="ai">AI</button><button data-v="bot" class="on">规则 bot</button></div>
-        <button class="btn ghost" id="btnNew">开一局</button>
-      </div>
       <div class="ctl">
         <button class="btn ghost" id="btnPlay">播放</button>
         <input type="range" id="seek" min="0" max="0" value="0">
         <span class="small" id="posInfo">—</span>
       </div>
+    </div>
+   <div class="col side">
+    <div class="card">
+      <div class="label">对局</div>
+      <div class="prow"><span>红方</span><div class="seg" id="side0"><button data-v="ai" class="on">AI</button><button data-v="bot">规则 bot</button></div></div>
+      <div class="prow"><span>蓝方</span><div class="seg" id="side1"><button data-v="ai">AI</button><button data-v="bot" class="on">规则 bot</button></div></div>
+      <div class="ctl" style="margin-top:12px"><button class="btn" id="btnNew" style="width:100%">开一局</button></div>
+    </div>
+    <div class="card">
+      <div class="label" style="margin-bottom:12px">倍速和视角</div>
       <div class="ctl">
         <div class="seg" id="speeds"><button data-v="1">×1</button><button data-v="2">×2</button><button data-v="4" class="on">×4</button><button data-v="8">×8</button><button data-v="16">×16</button></div>
+      </div>
+      <div class="ctl">
         <div class="seg" id="views"><button data-v="-1" class="on">全图</button><button data-v="0">红方视角</button><button data-v="1">蓝方视角</button></div>
       </div>
     </div>
@@ -118,12 +147,13 @@ input[type=range] { flex: 1; min-width: 140px; accent-color: var(--ink); }
       <div class="bar hide" id="expBarW"><i id="expBar"></i></div>
       <div class="ctl"><a class="btn ghost hide" id="dl" download>下载</a><button class="btn ghost hide" id="btnShare">存到相册 / 分享</button></div>
     </div>
+   </div>
   </section>
 </div>
 <input type="file" id="fileAdd" accept=".jsonl,.gz,.json,.txt" multiple class="hide">
 <input type="file" id="fileImport" accept=".json" class="hide">
 <script>
-window.GEN2_VER = '1.0.0';
+window.GEN2_VER = '1.0.1';
 document.getElementById('ver').textContent = 'v' + window.GEN2_VER;
 for (const s of ['sim.js', 'obs.js', 'bot.js', 'nn.js', 'train.js', 'view.js']) { const e = document.createElement('script'); e.src = s + '?v=' + window.GEN2_VER; e.async = false; document.body.appendChild(e); }
 </script>

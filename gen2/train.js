@@ -8,6 +8,12 @@ const CFG = {
   rlGames: 64, rlLr: 1e-4, rlLrMin: 1e-5, rlRounds: 120, rlFrozen: 10, rlClip: 0.5, eps: 0.2, vcoef: 0.5, lambda: 0.9, topFrac: 0.25, epochs: 2,
   evalEvery: 10, evalGames: 64, promote: 0.6, poolMax: 3, tau: 0.999, saveSecs: 180,
 };
+// ---------- 训练参数（界面上选，存在 localStorage）----------
+const PRESET = { vfast: { model: 'S', bc: 0.1, rl: 20, g: 32 }, fast: { model: 'S', bc: 0.25, rl: 50, g: 32 }, std: { model: 'S', bc: 0.5, rl: 120, g: 64 }, strong: { model: 'M', bc: 2, rl: 0, g: 64, rlInf: 1 } };
+let PRM = { preset: 'fast', model: 'S', bc: 0.25, rl: 50, g: 32 };
+try { const j = JSON.parse(localStorage.getItem('gen2_params') || 'null'); if (j && j.model) PRM = Object.assign(PRM, j); } catch (e) {}
+const rlTotal = () => PRM.rl < 0 ? Infinity : PRM.rl;      // rl = -1 表示不停
+function applyParams() { CFG.bcEpochs = PRM.bc; CFG.rlRounds = rlTotal(); CFG.rlGames = PRM.g; if (M && DATA && !TEST) M.bcTarget = Math.max(1, Math.ceil(CFG.bcEpochs * DATA.epochSamples / B)); }
 const TEST = /[?&]test=1/.test(location.search);      // 只给开发自测用：极小的模型、极短的流程
 if (TEST) { GE.PRESETS.T = { name: 'T', C: [8, 8, 8] }; Object.assign(CFG, { valEvery: 20, botEvery: 40, valBatches: 2, rlGames: 4, evalGames: 4, evalEvery: 1, rlFrozen: 1, saveSecs: 20 }); }
 const fmt = (x, d) => x == null || !isFinite(x) ? '—' : x.toLocaleString('zh-CN', { maximumFractionDigits: d == null ? 0 : d, minimumFractionDigits: d == null ? 0 : d });
@@ -124,13 +130,13 @@ async function start() {
   try {
     if (!M) {
       if (TEST) { await buildEngine('T'); M = newMeta('T'); } else {
-      await buildEngine('S'); M = newMeta('S'); log('快速版：S 档模型，模仿半遍数据，自我对弈 ' + CFG.rlRounds + ' 轮后自动停'); }
+      await buildEngine(PRM.model); M = newMeta(PRM.model); log('开始：' + PRM.model + ' 档模型，模仿 ' + PRM.bc + ' 遍数据，自我对弈 ' + (isFinite(rlTotal()) ? rlTotal() + ' 轮' : '不停') + '，每轮 ' + PRM.g + ' 局'); }
     }
-    M.running = true; M.epochSamples = DATA.epochSamples; M.bcTarget = TEST ? 60 : Math.ceil(CFG.bcEpochs * DATA.epochSamples / B);
+    M.running = true; M.epochSamples = DATA.epochSamples; applyParams(); if (TEST) M.bcTarget = 60; if (M.phase === 'done' && M.round < CFG.rlRounds) M.phase = 'rl';
     await put('meta', M); RUN.t0 = performance.now(); RUN.lastSave = Date.now();
     while (RUN.on && !RUN.stopping && M.phase !== 'done') { if (M.phase === 'bc') await bcLoop(); else if (M.round >= CFG.rlRounds) { M.phase = 'done'; log('训练完成：自我对弈 ' + M.round + ' 轮'); } else await rlRound(); }
   } catch (e) { crash('训练出错：' + (e.message || e) + (e.stack ? '\n' + e.stack : '')); return; }
-  RUN.on = false; M.running = false; const fin = M.phase === 'done'; await save(fin ? '训练完成' : '暂停'); $('btnRun').textContent = fin ? '已练完' : '继续训练'; $('btnRun').disabled = fin; $('status').textContent = fin ? '练完了' : '已暂停'; setLine(''); wake(false); render();
+  RUN.on = false; M.running = false; const fin = M.phase === 'done'; await save(fin ? '训练完成' : '暂停'); $('btnRun').textContent = fin ? '已练完' : '继续训练'; $('btnRun').disabled = false; $('status').textContent = fin ? '练完了' : '已暂停'; setLine(''); wake(false); render();
 }
 function stop() { if (!RUN.on) return; RUN.stopping = true; $('btnRun').disabled = true; $('btnRun').textContent = '正在停…'; setTimeout(() => { $('btnRun').disabled = false; }, 1500); }
 
@@ -142,7 +148,7 @@ async function bcLoop() {
     await step(bt, { mode: 0, lr, clip: CFG.bcClip, vcoef: 1, tau: CFG.tau });
     M.step++; M.samples += bt.B; nS += bt.B; beat();
     if (M.step % 50 === 0) {
-      const now = performance.now(); RUN.speed = nS / ((now - tS) / 1000); M.secs += (now - tS) / 1000; tS = now; nS = 0;
+      const now = performance.now(); RUN.speed = nS / ((now - tS) / 1000); try { localStorage.setItem('gen2_sp_' + M.cfg, String(Math.round(RUN.speed))); } catch (e) {} M.secs += (now - tS) / 1000; tS = now; nS = 0;
       const met = await withEng(() => eng.readMetrics());
       if (met[4] > 0) { RUN.trainAcc = met[1] / met[4]; RUN.loss = met[0] / met[4]; RUN.gnorm = met[5] / Math.max(1, met[6]); }
       if (M.step % 1000 === 0) log('第 ' + M.step + ' 步：策略损失 ' + fmt(RUN.loss, 3) + '，训练猜中 ' + pct(RUN.trainAcc) + '，梯度范数 ' + fmt(RUN.gnorm, 2) + '，学习率 ' + lr.toExponential(1));
@@ -195,7 +201,7 @@ async function rlRound() {
   const pool = (await get('pool')) || [];
   if (!pool.length) { pool.push(await withEng(() => eng.getWeights('E'))); await put('pool', pool); }
   const k = Math.floor(Math.random() * pool.length); await withEng(async () => eng.setWeights('O', pool[k]));
-  const frozen = M.round < CFG.rlFrozen, lr = cosLr(M.round, CFG.rlRounds, CFG.rlLr, CFG.rlLrMin);
+  const frozen = M.round < CFG.rlFrozen, lr = cosLr(M.round, isFinite(CFG.rlRounds) ? CFG.rlRounds : 1000, CFG.rlLr, CFG.rlLrMin);
   setLine('第 ' + (M.round + 1) + ' 轮：自我对弈（对手：池子里第 ' + (k + 1) + ' 个）');
   needMode = 'rl'; const t0 = performance.now();
   const st = (await W.call('rlRound', { target: CFG.rlGames, G: CFG.rlGames, opp: 'net', lambda: CFG.lambda, topFrac: CFG.topFrac })).stats;
@@ -208,7 +214,7 @@ async function rlRound() {
     if (bt.B < B) break;
   }
   const met = await withEng(() => eng.readMetrics()); const secs = (performance.now() - t0) / 1000; M.secs += secs;
-  RUN.speed = n / Math.max(0.001, (performance.now() - tS) / 1000);
+  RUN.speed = n / Math.max(0.001, (performance.now() - tS) / 1000); try { localStorage.setItem('gen2_rlg_' + M.cfg, String(secs / Math.max(1, st.games))); } catch (e) {}
   if (RUN.stopping) return;
   M.round++;
   const clipF = met[4] ? met[2] / met[4] : 0;
@@ -231,16 +237,45 @@ function rlVerdict(rp) {
     : { word: '没变化', cls: '', why: '对上一版胜率 ' + pct(rp.wr) + '（' + pct(rp.lo) + '–' + pct(rp.hi) + '），还分不出高下。' + extra };
 }
 
+// ---------- 参数界面 ----------
+function estimate() {
+  if (!DATA) return '读数据中…';
+  const model = M ? M.cfg : PRM.model, sp = +localStorage.getItem('gen2_sp_' + model) || 0, sg = +localStorage.getItem('gen2_rlg_' + model) || 0;
+  const bcN = Math.ceil(PRM.bc * DATA.epochSamples), bcLeft = Math.max(0, bcN - (M && M.phase === 'bc' ? M.samples : M ? bcN : 0));
+  const rlLeft = isFinite(rlTotal()) ? Math.max(0, rlTotal() - (M ? M.round : 0)) : Infinity;
+  const head = '模仿 ' + fmt(bcN / 1e4) + ' 万个样本 · 自我对弈 ' + (isFinite(rlTotal()) ? rlTotal() + ' 轮 × ' + PRM.g + ' 局' : '不停（每轮 ' + PRM.g + ' 局）');
+  if (!sp) return head + '。第一次跑，开始后会按实际速度估时间。';
+  const t1 = bcLeft / sp; if (!isFinite(rlLeft)) return head + '。模仿还要约 ' + dur(t1) + '，之后一直练，想停就点暂停。';
+  if (!sg) return head + '。模仿还要约 ' + dur(t1) + '；自我对弈的速度第一轮后才知道。';
+  return head + '。还要约 ' + dur(t1 + rlLeft * PRM.g * sg) + '（按这台 iPad 上次的速度）。';
+}
+function paramUI() {
+  const set = (id, v) => { for (const b of $(id).children) b.classList.toggle('on', b.dataset.v === String(v)); };
+  set('pPreset', PRM.preset); set('pModel', M ? M.cfg : PRM.model); set('pBc', PRM.bc); set('pRl', PRM.rl); set('pG', PRM.g);
+  for (const b of $('pModel').children) b.disabled = !!M;
+  $('pModelNote').textContent = M ? '换模型要先点下面的“重来”' : '';
+  $('pEst').textContent = estimate();
+  if (!RUN.on && M && !crashing) { const fin = M.phase === 'done' && M.round >= rlTotal(); $('btnRun').disabled = fin; $('btnRun').textContent = fin ? '已练完' : '继续训练'; }
+}
+function onParam(id, key) {
+  $(id).onclick = (e) => { const b = e.target.closest('button'); if (!b || b.disabled) return; const v = b.dataset.v;
+    if (key === 'preset') { if (v !== 'custom') { const p = PRESET[v]; PRM = { preset: v, model: M ? M.cfg : p.model, bc: p.bc, rl: p.rlInf ? -1 : p.rl, g: p.g }; } else PRM.preset = 'custom'; }
+    else { PRM[key] = key === 'model' ? v : +v; PRM.preset = 'custom'; }
+    try { localStorage.setItem('gen2_params', JSON.stringify(PRM)); } catch (err) {}
+    applyParams(); paramUI(); render(); };
+}
+
 // ---------- 界面 ----------
 function setLine(t) { RUN.line = t || ''; render(); }
 function render() {
+  if ($('pEst')) paramUI();
   $('phase').textContent = phaseName();
-  if (!M) { $('progL').textContent = RUN.line || (DATA ? '点“开始训练”：先测速选模型，然后模仿高手，学完自动进自我对弈。' : '—'); $('prog').style.width = '0'; return; }
+  if (!M) { $('progL').textContent = RUN.line || (DATA ? '左下角选好参数，点“开始训练”：先模仿高手，学完自动进自我对弈，练够轮数自动停。' : '—'); $('prog').style.width = '0'; return; }
   let p = 0, rem = NaN;
   if (M.phase === 'bc') { p = M.step / Math.max(1, M.bcTarget); if (RUN.speed > 0) rem = (M.bcTarget - M.step) * B / RUN.speed; }
-  else p = M.phase === 'done' ? 1 : M.round / CFG.rlRounds;
+  else p = M.phase === 'done' ? 1 : isFinite(CFG.rlRounds) ? M.round / CFG.rlRounds : 0;
   $('prog').style.width = (Math.min(1, p) * 100).toFixed(2) + '%';
-  $('progL').textContent = RUN.line || (M.phase === 'bc' ? '模仿进度 ' + (p * 100).toFixed(1) + '%' : M.phase === 'done' ? '练完了，可以去“观看”看它下，或者导出权重' : '自我对弈 第 ' + M.round + ' / ' + CFG.rlRounds + ' 轮 · 对手池 ' + (M.poolN || 1) + ' 个');
+  $('progL').textContent = RUN.line || (M.phase === 'bc' ? '模仿进度 ' + (p * 100).toFixed(1) + '%' : M.phase === 'done' ? '练完了，可以去“观看”看它下，或者导出权重' : '自我对弈 第 ' + M.round + (isFinite(CFG.rlRounds) ? ' / ' + CFG.rlRounds : '') + ' 轮 · 对手池 ' + (M.poolN || 1) + ' 个');
   $('progR').textContent = M.phase === 'bc' && RUN.on ? '还要约 ' + dur(rem) : (M.secs ? '累计 ' + dur(M.secs) : '');
   $('sSpeed').textContent = RUN.speed ? fmt(RUN.speed) : '—';
   const v = M.hist.val[M.hist.val.length - 1];
@@ -330,6 +365,7 @@ async function main() {
   $('tabTrain').onclick = () => { $('tabTrain').classList.add('on'); $('tabWatch').classList.remove('on'); $('pTrain').classList.remove('hide'); $('pWatch').classList.add('hide'); render(); };
   $('tabWatch').onclick = () => { $('tabWatch').classList.add('on'); $('tabTrain').classList.remove('on'); $('pWatch').classList.remove('hide'); $('pTrain').classList.add('hide'); if (window.VIEW) window.VIEW.show(); };
   $('btnRun').onclick = () => RUN.on ? stop() : start();
+  onParam('pPreset', 'preset'); onParam('pModel', 'model'); onParam('pBc', 'bc'); onParam('pRl', 'rl'); onParam('pG', 'g');
   $('btnExport').onclick = onExport; $('btnImport').onclick = () => $('fileImport').click(); $('fileImport').onchange = onImport;
   $('btnAdd').onclick = () => $('fileAdd').click(); $('fileAdd').onchange = onAdd; $('btnReset').onclick = onReset;
   window.addEventListener('resize', () => chart());
@@ -338,7 +374,7 @@ async function main() {
     startWorker(); await loadData();
     if (!navigator.gpu) throw Error('这个浏览器没有 WebGPU');
     await restoreOrCreate();
-    const fin = M && M.phase === 'done'; $('btnRun').disabled = !!fin; $('btnRun').textContent = fin ? '已练完' : M ? '继续训练' : '开始训练'; $('status').textContent = fin ? '练完了' : M ? '已暂停' : '还没开始';
+    const fin = M && M.phase === 'done' && M.round >= rlTotal(); $('btnRun').disabled = !!fin; $('btnRun').textContent = fin ? '已练完' : M ? '继续训练' : '开始训练'; $('status').textContent = fin ? '练完了' : M ? '已暂停' : '还没开始';
     render();
     if (M && M.running) { log('上次没停就关了（或出错刷新），自动接着练'); start(); }
   } catch (e) { log('✖ ' + (e.message || e)); $('status').textContent = '没法开始'; setLine(e.message || String(e)); }
