@@ -1,7 +1,7 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v17';
+const VERSION = 'v18';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
@@ -135,7 +135,7 @@ async function checkpoint(quiet) {
   try {
     const snap = await T.eng.snapshot(), cfg = Object.assign(GD.cleanCfg(T.cfg), { arch: GD.archOf(T.cfg) }), at = Date.now();
     await idbPut('ckpt', { json: GD.snapToJson(snap, T.cfg, { step: T.step, samples: T.samples }), adam: snap.adam, ema: snap.ema, step: T.step, samples: T.samples, cfg,
-      hist: T.hist.slice(-600), valHist: T.valHist.slice(), settings: getSettings(), at, ver: VERSION });
+      hist: T.hist.slice(-3000), valHist: T.valHist.slice(), settings: getSettings(), at, ver: VERSION });
     T.hasCkpt = true; T.ckStep = T.step; setCkInfo(T.step, at); if (!quiet) log('已存到本机（第 ' + T.step + ' 步）'); refreshButtons(); return true;
   } catch (e) { log('存档失败：' + (e.message || e)); return false; }
 }
@@ -217,8 +217,8 @@ async function trainLoop() {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
     const feat = !!T.cfg.feat;
-    // 同时推进 256 局（以前 64 局）：相邻几批不再几乎是同一批对局的连续局面，梯度更“新鲜”
-    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
+    // 同时推进 256 局；每局最多取 96 个样本就换一局（随机起点），对局阶段的分布从头到尾保持不变，和验证集接近
+    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
     const saved = await checkpoint(true);       // 先存一次，之后出错才能自动续跑
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, settings: getSettings(), ver: VERSION }));
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');

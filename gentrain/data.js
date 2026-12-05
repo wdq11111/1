@@ -25,6 +25,9 @@ class Sampler {
     // loserW：输家走法的策略权重（0 = 只学赢家，验证集固定为 0；1 = 输赢一样）。价值头总是用两边的局面
     this.loserW = o.loserW != null ? Math.max(0, Math.min(1, +o.loserW || 0)) : (o.imitateAll ? 1 : 0);
     this.rng = mulberry32(o.seed == null ? 1 : o.seed); this.epochGames = 0;
+    // maxTake：每局最多取这么多个样本就换一局（随机起点）。这样任何时刻池子里各对局所处的阶段分布都一样，
+    // 不会出现“一批对局同时开局 → 损失骤降又慢慢回升”的来回摆动（刷新续跑后也一样）。0 = 不限（验证集用，保持同一套题）
+    this.maxTake = o.maxTake | 0;
     this.feat = !!o.feat; this.nc = this.feat ? NCF : NC;      // feat：规则特征（42 通道）
     const crop = o.crop !== false, G = {};
     for (const R of recs) { const hb = crop ? bucketOf(R.h) : P, wb = crop ? bucketOf(R.w) : P, k = hb + 'x' + wb; (G[k] = G[k] || { crop: [hb, wb], recs: [], pool: [] }).recs.push(R); }
@@ -33,7 +36,7 @@ class Sampler {
   _newCursor(grp) {
     const R = grp.recs[(this.rng() * grp.recs.length) | 0], rp = new GIO.Replay(R, this.feat); this.epochGames++;
     const skip = (this.rng() * (R.nmoves / 2.5)) | 0; for (let i = 0; i < skip && rp.step(null); i++) {}    // 随机起点，打散阶段
-    return rp;
+    rp.taken = 0; return rp;
   }
   // out：复用的批缓冲（默认每个采样器一个；writeBuffer 会立即拷贝，所以可以马上复用）
   nextBatch(B, out) {
@@ -45,7 +48,7 @@ class Sampler {
     x.fill(0, 0, B * hw * NC); sm.fill(0, 0, B * SMW);
     let k = 0, wsum = 0; const self = this;
     while (k < B) {
-      const ci = (this.rng() * ps) | 0; if (!pool[ci] || pool[ci].done) pool[ci] = this._newCursor(grp);
+      const ci = (this.rng() * ps) | 0; if (!pool[ci] || pool[ci].done || (this.maxTake && pool[ci].taken >= this.maxTake)) pool[ci] = this._newCursor(grp);
       const rp = pool[ci]; let got = false, guard = 0;
       while (!got && !rp.done && guard++ < 400) {
         rp.step((p, s, e, f, t, mem, hist) => {
@@ -57,7 +60,7 @@ class Sampler {
           const o = k * SMW; writeMovable(g, p, sm, o + 4, ww);
           const win = (p === rp.R.winner), w = win ? 1 : self.loserW;
           sm[o] = (r * ww + c) * 8 + (lab & 7); smf[o + 1] = w; smf[o + 2] = win ? 1 : -1; smf[o + 3] = g.H * W;
-          wsum += w; k++; got = true;
+          wsum += w; k++; got = true; rp.taken++;
         });
       }
     }
