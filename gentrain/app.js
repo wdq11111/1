@@ -1,11 +1,11 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v19';
+const VERSION = 'v20';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
-const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 2048, MB = 1048576;
+const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 4096, MB = 1048576;     // 验证 4096 个局面：前 2048 个和 v10 起同一套
 const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW'];
 const editedSettings = new Set();
 let restarting = false, wakeLock = null, wdTimer = null;
@@ -197,16 +197,18 @@ const withBest = (fn) => rawBetter() ? fn() : T.eng.withEma(fn);
 function onMetrics(m) {
   if (!m) return;
   if (m.bad > 0) { T.bad = (T.bad || 0) + m.bad; log('⚠ 有 ' + m.bad + ' 步出现 NaN/Inf，GPU 跳过了这些步的更新'); if (T.bad > 16) throw Error('反复出现 NaN/Inf'); }
-  if (m.steps > 0) { T.ema = T.ema == null ? m.pol : T.ema * 0.7 + m.pol * 0.3; T.lastGn = m.gnorm; T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); }
+  // 损失曲线按约 150 步平滑（每批只来自一种地图尺寸，批与批之间损失本来就差得多，平滑太少看起来像大起大落）
+  if (m.steps > 0) { T.nEma = (T.nEma || 0) + 1; const a = Math.max(1 - Math.exp(-m.steps / 150), 1 / T.nEma);
+    T.ema = T.ema == null ? m.pol : T.ema + a * (m.pol - T.ema); T.lastGn = m.gnorm; T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); }
 }
 // 验证两次：平均权重（主要成绩，导出/对局也用它）和当前权重（对照）
 async function validate(valSet) {
   heartbeat('验证开始'); touch();
   const cancel = () => { touch(); return T.stopRequested || restarting; }, t0 = performance.now();     // 每批都告诉看门狗还在跑
-  const ev = await T.eng.withEma(() => T.eng.evaluate(valSet, cancel)); if (!ev) return; touch();
-  const raw = await T.eng.evaluate(valSet, cancel); if (!raw) return;
+  const both = await T.eng.evaluateBoth(valSet, cancel); if (!both) return;
+  const ev = both.ema, raw = both.raw;
   T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc, raw1: raw.top1 });
-  log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 策略损失 ' + ev.pol.toFixed(3) + '（平均权重）｜当前权重 top1 ' + (raw.top1 * 100).toFixed(1) + '% 损失 ' + raw.pol.toFixed(3) + '（' + ev.n + ' 个样本，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）');
+  log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 策略损失 ' + ev.pol.toFixed(3) + '（平均权重）｜当前权重 top1 ' + (raw.top1 * 100).toFixed(1) + '% 损失 ' + raw.pol.toFixed(3) + '（' + ev.n + ' 个局面，其中赢家走法 ' + ev.nPol + ' 个，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）');
   refreshStats(); drawChart(); touch(); heartbeat('验证结束');
 }
 async function trainLoop() {
@@ -393,8 +395,11 @@ function drawChart() {
   const c = $('chart'), g = c.getContext('2d'), W = c.width, H = c.height, dark = matchMedia('(prefers-color-scheme: dark)').matches;
   g.clearRect(0, 0, W, H); const ink = dark ? '#98a2b3' : '#667085', pad = { l: 46, r: 46, t: 14, b: 28 };
   const pts = T.hist.filter(p => p.l != null && isFinite(p.l)); if (pts.length < 2) { g.fillStyle = ink; g.font = '24px sans-serif'; g.fillText('训练开始后这里显示曲线', 20, H / 2); return; }
-  const x0 = pts[0].s, x1 = Math.max(pts[pts.length - 1].s, x0 + 1), ys = pts.map(p => p.l), lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys), sx = s => pad.l + (s - x0) / (x1 - x0) * (W - pad.l - pad.r);
-  const syL = l => H - pad.b - (l - lo) / Math.max(1e-6, hi - lo) * (H - pad.t - pad.b), syA = a => H - pad.b - a * (H - pad.t - pad.b);
+  const x0 = pts[0].s, x1 = Math.max(pts[pts.length - 1].s, x0 + 1), sx = s => pad.l + (s - x0) / (x1 - x0) * (W - pad.l - pad.r);
+  // 纵轴：去掉开头 10% 的步数（刚开始损失很高）和两端各 1% 的点，避免被极端值撑开或压扁
+  const body = pts.filter(p => p.s >= x0 + 0.1 * (x1 - x0)), ys = (body.length > 20 ? body : pts).map(p => p.l).sort((a, b) => a - b);
+  let lo = ys[Math.floor(ys.length * 0.01)], hi = ys[Math.min(ys.length - 1, Math.ceil(ys.length * 0.99))]; const padY = Math.max(0.02, (hi - lo) * 0.15); lo -= padY; hi += padY;
+  const syL = l => H - pad.b - (Math.min(hi, Math.max(lo, l)) - lo) / Math.max(1e-6, hi - lo) * (H - pad.t - pad.b), syA = a => H - pad.b - a * (H - pad.t - pad.b);
   g.strokeStyle = dark ? '#2a2f3a' : '#e3e6ec'; g.lineWidth = 1; g.fillStyle = ink; g.font = '20px sans-serif';
   for (let i = 0; i <= 4; i++) { const y = pad.t + i * (H - pad.t - pad.b) / 4; g.beginPath(); g.moveTo(pad.l, y); g.lineTo(W - pad.r, y); g.stroke();
     g.fillText((hi - i * (hi - lo) / 4).toFixed(2), 2, y + 6); g.fillText(((1 - i / 4) * 100).toFixed(0) + '%', W - pad.r + 4, y + 6); }

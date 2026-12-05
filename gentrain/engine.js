@@ -378,7 +378,7 @@ ${GRID}
   if (GN[1] != 0.0) { return; }
   for (var i = gid.x; i < E.n; i = i + nw.x * 256u) { WE[i] = WE[i] + E.a * (W[i] - WE[i]); }
 }`;
-const EMA_DECAY = 0.999;
+const EMA_DECAY = 0.999, EVN = 4096;     // EVN：一次验证最多多少个样本（evaluateBoth 用两倍的空间）
 
 // ---------- 设备 ----------
 async function createDevice() {
@@ -439,7 +439,7 @@ class Engine {
     this.PA = this._buf(B * 2 * S);
     const kmax = Math.max(...[net.stem, ...net.blocks.flatMap(b => [b.c1, b.c2]), net.ph, net.pol].map(c => (c.k * c.k * c.cin + 1) * c.cout));
     this.PT = this._buf(NCH * kmax * S); this.SP = this._buf(NCH * S); this.GN = this._buf(4 * S); this.MET = this._buf(8 * S);
-    this.EV = this._buf(4096 * 4 * S);
+    this.EV = this._buf(2 * EVN * 4 * S);
     this.stage = [0, 1, 2].map(() => this._buf(32, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST));
     // 每层的偏移量（常量，写一次）
     const layU = (w, b, w2, b2) => { const u = this._uni(16); dev.queue.writeBuffer(u, 0, new Uint32Array([w, b, w2 || 0, b2 || 0])); return u; };
@@ -597,7 +597,7 @@ class Engine {
     let off = 0; const vt = [];
     for (const batch of batches) {
       if (cancel && cancel()) return null;
-      if (off + batch.B > 4096) break;
+      if (off + batch.B > EVN) break;
       const d = this._dims(batch, off); this._run(this.ops.eval, d);
       for (let i = 0; i < batch.B; i++) vt.push(batch.smf[i * SMW + 2]);
       off += batch.B;
@@ -611,6 +611,32 @@ class Engine {
       if ((v > 0) === (vt[i] > 0)) vAcc++; vMse += (v - vt[i]) ** 2;
     }
     return { top1: top1 / Math.max(1, nPol), top5: top5 / Math.max(1, nPol), pol: pol / Math.max(1, nPol), vAcc: vAcc / Math.max(1, off), vMse: vMse / Math.max(1, off), n: off };
+  }
+  // 一遍验证同时算当前权重和平均权重（每批只上传一次数据、CPU 只生成一次）。返回 { raw, ema }，格式同 evaluate
+  async evaluateBoth(batches, cancel) {
+    let off = 0; const vt = [], nb = this.n * 4, q = this.dev.queue, eo = new Uint32Array(1);
+    const swap = (a, b) => { const enc = this.dev.createCommandEncoder(); enc.copyBufferToBuffer(a, 0, this.WT, 0, nb); enc.copyBufferToBuffer(b, 0, a, 0, nb); enc.copyBufferToBuffer(this.WT, 0, b, 0, nb); q.submit([enc.finish()]); };
+    for (const batch of batches) {
+      if (cancel && cancel()) return null;
+      if (off + batch.B > EVN) break;
+      const d = this._dims(batch, off); this._run(this.ops.eval, d);         // 当前权重 → EV[off..]
+      eo[0] = EVN + off; q.writeBuffer(this.bD, 28, eo);
+      swap(this.W, this.WE); this._run(this.ops.eval, d); swap(this.W, this.WE);     // 平均权重 → EV[EVN+off..]，再换回来
+      for (let i = 0; i < batch.B; i++) vt.push(batch.smf[i * SMW + 2]);
+      off += batch.B;
+      await new Promise(r => setTimeout(r, 0));
+    }
+    const ev = await this._read([[this.EV, 0, off * 4], [this.EV, EVN * 4, off * 4]]);
+    const summ = (base) => {
+      let nPol = 0, top1 = 0, top5 = 0, pol = 0, vAcc = 0, vMse = 0;
+      for (let i = 0; i < off; i++) {
+        const j = (base + i) * 4, nll = ev[j], rank = ev[j + 1], v = ev[j + 2], w = ev[j + 3];
+        if (w > 0) { nPol++; pol += nll; if (rank < 0.5) top1++; if (rank < 4.5) top5++; }
+        if ((v > 0) === (vt[i] > 0)) vAcc++; vMse += (v - vt[i]) ** 2;
+      }
+      return { top1: top1 / Math.max(1, nPol), top5: top5 / Math.max(1, nPol), pol: pol / Math.max(1, nPol), vAcc: vAcc / Math.max(1, off), vMse: vMse / Math.max(1, off), n: off, nPol };
+    };
+    return { raw: summ(0), ema: summ(off) };
   }
   // 推理：返回紧凑 logits [B, hh, ww, 8] 和价值 [B]
   async predict(batch) {
