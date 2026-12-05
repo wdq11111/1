@@ -7,12 +7,12 @@
  *
  * 数据布局：激活值一律是紧凑的 [B, hh, ww, C]（hh×ww 是这一批的裁剪尺寸，20/23/26 三档）。
  * 地图外的格子在每层卷积后乘“在地图内”掩码清零，所以裁剪和不裁剪数学上完全一样。
- * 每个样本的附加信息 SM（SMW = 35 个 u32）：[标签(紧凑动作号), 策略权重 w, 价值目标 vT, 地图格数, 可走格位图 ×22, 价值头全局标量 ×9（f32，见 sim.js 的 valueScalars）]。
+ * 每个样本的附加信息 SM（SMW = 36 个 u32；第 36 个是 PPO 的旧策略 NLL+1，0 = 普通模仿）：[标签(紧凑动作号), 策略权重 w, 价值目标 vT, 地图格数, 可走格位图 ×22, 价值头全局标量 ×9（f32，见 sim.js 的 valueScalars）]。
  * v21：价值头多了两个追加在参数末尾、初始化为 0 的张量（全局标量 → d1 预激活、→ 输出），旧存档载入后行为不变，能直接续训。
  */
 (function (root) {
 'use strict';
-const P = 26, NC = 19, NCF = 42, NSV = 9, SCB = 26, SMW = SCB + NSV, INV = 0xffffffff, NCH = 64;     // SCB：SM 里价值头标量的起点；NSV：标量个数（要和 sim.js 一致）
+const P = 26, NC = 19, NCF = 42, NSV = 9, SCB = 26, SPO = SCB + NSV, SMW = SPO + 1, INV = 0xffffffff, NCH = 64, PPO_EPS = 0.2;     // SPO：PPO 旧策略 NLL 的位置（存 nllOld+1，0 = 普通模仿）     // SCB：SM 里价值头标量的起点；NSV：标量个数（要和 sim.js 一致）
 const PRESETS = {
   tiny: { C: 24, N: 2 }, mid: { C: 32, N: 3 }, small: { C: 48, N: 4 }, medium: { C: 64, N: 6 }, large: { C: 96, N: 8 },
   // 全局池化（KataGo 式）：在这些残差块后把全图均值+最大值经全连接加回每个格子，让每个格子都能看到整张地图
@@ -273,13 +273,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   red[li] = cnt; workgroupBarrier(); reduceSum(li);
   if (li == 0u) { let o = (D.eoff + b) * 4u; EV[o] = nll; EV[o + 1u] = red[0]; EV[o + 2u] = V[b]; EV[o + 3u] = w; }
 }` : `
-  let sc = w / D.denom;
+  // PPO（v25）：po = nllOld + 1。ratio r = π/π_old；优势 A 存在 w 里（可以为负）。没被裁剪时梯度 = A·r·(softmax − onehot)/denom，被裁剪时为 0
+  let po = bitcast<f32>(SM[b * ${SMW}u + ${SPO}u]); var sc = w / D.denom; var lossP = nll * sc; var clip = -1.0;
+  if (po >= 1.0) {
+    let r = exp(min(po - 1.0 - nll, 20.0)); let rc = clamp(r, ${1 - PPO_EPS}, ${1 + PPO_EPS});
+    let clipped = (w > 0.0 && r > ${1 + PPO_EPS}) || (w < 0.0 && r < ${1 - PPO_EPS});
+    sc = select(w * r / D.denom, 0.0, clipped); lossP = -min(r * w, rc * w) / D.denom; clip = select(0.0, 1.0, clipped);
+  }
   for (var a = li; a < n; a = a + 256u) {
     var g = 0.0;
     if (legal(b, a)) { g = exp(LG[base + a] - lse); if (a == lab) { g = g - 1.0; } g = g * sc; }
     DL[base + a] = g;
   }
-  if (li == 0u) { PA[b * 2u] = nll * sc; let dv = V[b] - bitcast<f32>(SM[b * ${SMW}u + 2u]); PA[b * 2u + 1u] = dv * dv * D.invB; }
+  if (li == 0u) { PA[b * 3u] = lossP; let dv = V[b] - bitcast<f32>(SM[b * ${SMW}u + 2u]); PA[b * 3u + 1u] = dv * dv * D.invB; PA[b * 3u + 2u] = clip; }
 }`);
 }
 const headB = (C) => HDR + declare([DU, LU, ['SM', 'r', 'u32'], ['V', 'r'], ['D1', 'r'], ['Wt', 'r'], ['DP1', 'rw'], ['DP2', 'rw'], ['DPO', 'rw']]) + `const I = ${2 * C}u;
@@ -376,14 +382,15 @@ fn rsum(li: u32) -> f32 { workgroupBarrier(); for (var st = 128u; st > 0u; st = 
 fn main(@builtin(local_invocation_index) li: u32) {
   var s0 = 0.0; if (li < ${NCH}u) { s0 = SP[li]; } red[li] = s0; let ss = rsum(li);
   var s1 = 0.0; if (li < ${NCH}u) { s1 = SP[${NCH}u + li]; } red[li] = s1; let sv = rsum(li);
-  var a = 0.0; for (var b = li; b < D.B; b = b + 256u) { a = a + PA[b * 2u]; } red[li] = a; let pol = rsum(li);
-  var c = 0.0; for (var b = li; b < D.B; b = b + 256u) { c = c + PA[b * 2u + 1u]; } red[li] = c; let val = rsum(li);
+  var a = 0.0; for (var b = li; b < D.B; b = b + 256u) { a = a + PA[b * 3u]; } red[li] = a; let pol = rsum(li);
+  var c = 0.0; for (var b = li; b < D.B; b = b + 256u) { c = c + PA[b * 3u + 1u]; } red[li] = c; let val = rsum(li);
+  var cc = 0.0; var cn = 0.0; for (var b = li; b < D.B; b = b + 256u) { let x = PA[b * 3u + 2u]; if (x >= 0.0) { cn = cn + 1.0; cc = cc + x; } } red[li] = cc; let nclip = rsum(li); red[li] = cn; let nppo = rsum(li);     // PPO 样本里被裁剪的比例
   var na = 0.0; for (var i = li; i < D.B * 64u; i = i + 256u) { if (D1[i] > 0.0) { na = na + 1.0; } } red[li] = na; let nact = rsum(li);     // 诊断：d1 的 64 个单元有多少是活的
   var av = 0.0; for (var b = li; b < D.B; b = b + 256u) { av = av + abs(V[b]); } red[li] = av; let sav = rsum(li);                            // 诊断：价值输出的平均绝对值（≈0 说明输出恒定）
   if (li == 0u) {
     let gn = sqrt(ss); let gv = sqrt(sv); let bad = ${isBad('gn')} || ${isBad('gv')} || ${isBad('pol')} || ${isBad('val')};
     GN[0] = gn; GN[1] = select(0.0, 1.0, bad); GN[2] = gv;
-    if (bad) { MET[4] = MET[4] + 1.0; } else { MET[0] = MET[0] + pol; MET[1] = MET[1] + val; MET[2] = MET[2] + gn; MET[3] = MET[3] + 1.0; MET[5] = MET[5] + nact / f32(D.B * 64u); MET[6] = MET[6] + sav / f32(D.B); MET[7] = MET[7] + gv; }
+    if (bad) { MET[4] = MET[4] + 1.0; } else { MET[0] = MET[0] + pol; MET[1] = MET[1] + val; MET[2] = MET[2] + gn; MET[3] = MET[3] + 1.0; MET[5] = MET[5] + nact / f32(D.B * 64u); MET[6] = MET[6] + sav / f32(D.B); MET[7] = MET[7] + gv; MET[8] = MET[8] + nclip; MET[9] = MET[9] + nppo; }
   }
 }`;
 const K_ADAM = HDR + declare([['A', 'u', 'AU'], ['GN', 'r'], ['G', 'r'], ['W', 'rw'], ['M1', 'rw'], ['M2', 'rw']]) + `
@@ -462,11 +469,11 @@ class Engine {
     this.PH = act(); this.LG = this._buf(M * 8 * S); this.DL = this._buf(M * 8 * S); this.gX = act(); this.gY = act();
     this.PO = this._buf(B * 2 * C * S); this.AMv = this._buf(B * C * S); this.D1 = this._buf(B * 64 * S); this.V = this._buf(B * S);
     this.DP1 = this._buf(B * 64 * S); this.DP2 = this._buf(B * S); this.DPO = this._buf(B * 2 * C * S); this.DGB = this._buf(B * C * S); this.DPG = this._buf(B * 2 * C * S);
-    this.PA = this._buf(B * 2 * S);
+    this.PA = this._buf(B * 3 * S);
     const kmax = Math.max(...[net.stem, ...net.blocks.flatMap(b => [b.c1, b.c2]), net.ph, net.pol].map(c => (c.k * c.k * c.cin + 1) * c.cout));
-    this.PT = this._buf(NCH * kmax * S); this.SP = this._buf(2 * NCH * S); this.GN = this._buf(4 * S); this.MET = this._buf(8 * S);
+    this.PT = this._buf(NCH * kmax * S); this.SP = this._buf(2 * NCH * S); this.GN = this._buf(4 * S); this.MET = this._buf(12 * S);
     this.EV = this._buf(2 * EVN * 4 * S);
-    this.stage = [0, 1, 2].map(() => this._buf(32, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST));
+    this.stage = [0, 1, 2].map(() => this._buf(48, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST));
     // 每层的偏移量（常量，写一次）
     const layU = (w, b, w2, b2, w3, w4) => { const u = this._uni(32); dev.queue.writeBuffer(u, 0, new Uint32Array([w, b, w2 || 0, b2 || 0, w3 || 0, w4 || 0, 0, 0])); return u; };
     const convs = [net.stem, ...net.blocks.flatMap(b => [b.c1, b.c2]), net.ph, net.pol];
@@ -624,9 +631,9 @@ class Engine {
   // 返回 null 表示还没有读数；{pol,val,gnorm,steps,bad}
   async sync(wait) {
     const st = this.stage[this._si++ % 3], enc = this.dev.createCommandEncoder();
-    enc.copyBufferToBuffer(this.MET, 0, st, 0, 32); this.dev.queue.submit([enc.finish()]);
-    this.dev.queue.writeBuffer(this.MET, 0, new Float32Array(8));
-    const prom = st.mapAsync(GPUMapMode.READ).then(() => { const a = new Float32Array(st.getMappedRange().slice(0)); st.unmap(); const k = Math.max(1, a[3]); return { pol: a[0] / k, val: a[1] / k, gnorm: a[2] / k, steps: a[3], bad: a[4], act: a[5] / k, absV: a[6] / k, gnV: a[7] / k }; });
+    enc.copyBufferToBuffer(this.MET, 0, st, 0, 48); this.dev.queue.submit([enc.finish()]);
+    this.dev.queue.writeBuffer(this.MET, 0, new Float32Array(12));
+    const prom = st.mapAsync(GPUMapMode.READ).then(() => { const a = new Float32Array(st.getMappedRange().slice(0)); st.unmap(); const k = Math.max(1, a[3]); return { pol: a[0] / k, val: a[1] / k, gnorm: a[2] / k, steps: a[3], bad: a[4], act: a[5] / k, absV: a[6] / k, gnV: a[7] / k, clipN: a[8], ppoN: a[9] }; });
     const prev = this._pending; this._pending = prom;
     if (wait) { if (prev) await prev; this._pending = null; return prom; }
     return prev ? prev : null;
@@ -685,6 +692,6 @@ class Engine {
   destroy() { this.dead = true; for (const b of this.buffers) { try { b.destroy(); } catch (e) {} } this.buffers = []; this.bytes = 0; }
 }
 
-const GEngine = { P, NC, NCF, NSV, SCB, inC, SMW, EMA_DECAY, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
+const GEngine = { P, NC, NCF, NSV, SCB, SPO, PPO_EPS, inC, SMW, EMA_DECAY, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
 if (typeof module !== 'undefined' && module.exports) module.exports = GEngine; else root.GEngine = GEngine;
 })(typeof self !== 'undefined' ? self : this);

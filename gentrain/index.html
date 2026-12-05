@@ -25,7 +25,7 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 </head>
 <body><div class="wrap">
 <h1>将军训练台</h1>
-<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v24</span> · <a href="viewer/" style="color:var(--acc)">对局观看 / 录像 →</a></div>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v25</span> · <a href="viewer/" style="color:var(--acc)">对局观看 / 录像 →</a></div>
 
 <div class="card"><h2><span class="n">1</span>载入对局数据</h2>
  <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
@@ -80,7 +80,8 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 <div class="card"><h2><span class="n">5</span>自我对弈（强化学习，实验）</h2>
  <div class="row"><label>每轮对局 <input id="rlGames" type="number" value="32" min="2" step="2"></label><label>每轮训练步数 <input id="rlSteps" type="number" value="100" min="0" step="50"></label><label>学习率（批 64 时） <input id="rlLr" type="number" value="0.0001" step="0.00005" min="0.000001"></label><label>人类数据比例 <input id="rlHuman" type="number" value="0.5" step="0.1" min="0" max="1"></label></div>
  <div class="row"><label>自我对弈温度 <input id="rlTemp" type="number" value="1" step="0.1" min="0"></label><label>最长 tick <input id="rlTick" type="number" value="1000" min="100" step="100"></label><label>每几轮评估 <input id="rlEvalEvery" type="number" value="5" min="1"></label><label>评估局数 <input id="rlEvalGames" type="number" value="32" min="2" step="2"></label></div>
- <div class="row"><label>对手 <select id="rlOpp"><option value="self">自己（自我对弈）</option><option value="bot">规则 bot</option><option value="mix" selected>一半自己、一半规则 bot</option></select></label><label>对 bot 的局 <select id="rlBotMoves"><option value="0" selected>只学模型自己赢的走法</option><option value="1">也学 bot 赢的走法</option></select></label></div>
+ <div class="row"><label>对手 <select id="rlOpp"><option value="self">自己（自我对弈）</option><option value="bot">规则 bot</option><option value="mix" selected>一半自己、一半规则 bot</option></select></label><label>对 bot 的局 <select id="rlBotMoves"><option value="0" selected>只学模型自己的走法</option><option value="1">也学 bot 赢的走法（当模仿）</option></select></label></div>
+ <div class="row"><label>算法 <select id="rlAlgo"><option value="ppo" selected>PPO（推荐）</option><option value="win">只学赢家的走法（v23 的做法）</option></select></label><label>GAE λ <input id="rlLambda" type="number" value="0.95" step="0.01" min="0" max="1"></label></div>
  <div class="row"><button id="btnRL" disabled>开始 / 继续自我对弈</button><button id="btnRLStop" class="stop" disabled>停止</button><button id="btnRLRef" class="sec" disabled>把当前模型设为新起点</button></div>
  <div id="rlOut" class="mut">检测中…</div>
  <div class="mut">先载入数据（用里面的真实地图，训练时还要混人类数据），再有一个训练好的模型（本机存档或导入的权重）。每一轮：当前模型自己和自己下若干局，分出胜负的对局只学赢家的走法（输家的局面只用来训练价值头），再按比例混入人类数据，免得越练越偏。每几轮和“起点模型”（开始自我对弈时的权重）对打一次：胜率超过 50% 才说明变强了。批大小用上面训练区的设置；中途出错会自动存档、刷新、接着练。</div>
@@ -95,9 +96,9 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
  <details><summary>环境信息</summary><div id="env" class="mut"></div></details></div>
 </div>
-<script src="sim.js?v=24"></script>
-<script src="engine.js?v=24"></script>
-<script src="bot.js?v=24"></script>
-<script src="data.js?v=24"></script>
-<script src="app.js?v=24"></script>
+<script src="sim.js?v=25"></script>
+<script src="engine.js?v=25"></script>
+<script src="bot.js?v=25"></script>
+<script src="data.js?v=25"></script>
+<script src="app.js?v=25"></script>
 </body></html>
