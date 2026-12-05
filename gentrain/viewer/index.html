@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>对局观看 · 录像 · generals.io AI</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#14171f;--mut:#667085;--line:#e3e6ec;--acc:#2f6df6;--acc2:#e8eefe;--ok:#12a150;--bad:#d92d20;--warn:#b54708;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c25;--ink:#eef0f5;--mut:#98a2b3;--line:#2a2f3a;--acc:#6b9bff;--acc2:#1d2740;--ok:#3ccf7e;--bad:#ff6b5f;--warn:#f5a54a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;padding:max(14px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) 40px max(14px,env(safe-area-inset-left))}
+.wrap{max-width:1240px;margin:0 auto}h1{font-size:22px;margin:6px 0 2px}.sub{color:var(--mut);font-size:14px;margin-bottom:12px}.sub a{color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:12px 0}.card h2{font-size:16px;margin:0 0 10px;display:flex;gap:8px;align-items:center}
+.n{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--acc);color:#fff;font-size:13px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:8px 0}label{font-size:14px;color:var(--mut)}
+select,input[type=number]{font:inherit;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);min-height:44px}input[type=number]{width:96px}
+button{font:inherit;font-weight:600;padding:11px 16px;min-height:44px;border-radius:12px;border:0;background:var(--acc);color:#fff;cursor:pointer}button.sec{background:var(--acc2);color:var(--acc)}button.stop{background:var(--bad)}button:disabled{opacity:.45;cursor:default}
+.file{display:inline-block;padding:11px 16px;border-radius:12px;background:var(--acc2);color:var(--acc);font-weight:600;min-height:44px;cursor:pointer;text-decoration:none}.file input{display:none}
+.mut{color:var(--mut);font-size:13px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.tag{display:inline-block;padding:2px 8px;border-radius:99px;background:var(--acc2);color:var(--acc);font-size:12px;font-weight:600}
+#cv{width:100%;aspect-ratio:16/9;height:auto;display:block;border-radius:12px;background:#0f1218;touch-action:manipulation}
+#seek{flex:1;min-width:200px;height:44px;accent-color:var(--acc)}
+.seg{display:flex;flex-wrap:wrap;gap:6px}.seg button{padding:8px 12px;min-height:40px;background:var(--acc2);color:var(--acc)}.seg button.on{background:var(--acc);color:#fff}
+.chk{display:flex;align-items:center;gap:6px}.chk input{width:22px;height:22px}
+progress{width:100%;height:10px;accent-color:var(--acc)}
+#log{width:100%;height:150px;font:12px/1.45 ui-monospace,Menlo,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:10px;resize:vertical}
+</style>
+</head>
+<body><div class="wrap">
+<h1>对局观看 · 录像</h1>
+<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v1</span> · <a href="../">← 回训练页</a></div>
+
+<div class="card"><h2><span class="n">1</span>模型和地图</h2>
+ <div class="row"><label class="file">导入模型 A（.json）<input id="fileA" type="file" accept=".json,application/json"></label><span id="infoA" class="mut">还没导入</span></div>
+ <div class="row"><label class="file">导入模型 B（可选）<input id="fileB" type="file" accept=".json,application/json"></label><span id="infoB" class="mut">不导入就只用模型 A（可以 A 打 A，也可以 A 打随机走法）</span></div>
+ <div class="row"><label>地图来源 <select id="mapSrc"><option value="cache">训练页缓存的对局数据</option><option value="file">选一个对局数据文件</option><option value="random">随机生成地图</option></select></label>
+  <label class="file" id="mapFileLbl" style="display:none">选择 .jsonl / .jsonl.gz<input id="mapFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label></div>
+ <div id="mapInfo" class="mut">检测中…</div>
+</div>
+
+<div class="card"><h2><span class="n">2</span>对局</h2>
+ <div class="row"><label>红方 <select id="side0"><option value="A">模型 A</option><option value="B">模型 B</option><option value="R">随机走法</option></select></label>
+  <label>蓝方 <select id="side1"><option value="A">模型 A</option><option value="B">模型 B</option><option value="R">随机走法</option></select></label>
+  <label>温度 <input id="temp" type="number" value="0.5" step="0.1" min="0" max="3"></label><label>最长 tick <input id="maxTick" type="number" value="1000" step="100" min="50" max="5000"></label></div>
+ <div class="row"><button id="btnNew" disabled>换一张地图开一局</button><button id="btnSame" class="sec" disabled>同一张地图再来一局</button></div>
+ <div id="gameInfo" class="mut">温度 0 = 每步都走模型最想走的那步；越大越随机。边算边播，不用等整局算完。</div>
+</div>
+
+<div class="card">
+ <canvas id="cv"></canvas>
+ <div class="row"><button id="btnPlay" disabled>▶ 播放</button><button id="btnBack" class="sec" disabled>◀ 1</button><button id="btnFwd" class="sec" disabled>1 ▶</button><input id="seek" type="range" min="0" max="0" value="0" step="1" disabled><span id="posInfo" class="mut"></span></div>
+ <div class="row"><span class="mut">倍率</span><div class="seg" id="speeds"></div><input id="speed" type="number" value="4" step="0.5" min="0.1" max="256"></div>
+ <div class="row"><label>视角 <select id="view"><option value="all">全图（上帝视角）</option><option value="0">红方视角（战争迷雾）</option><option value="1">蓝方视角（战争迷雾）</option></select></label>
+  <label class="chk"><input id="arrows" type="checkbox" checked>显示走子箭头</label></div>
+ <div class="mut">×1 = 真实比赛速度（每秒 2 个 tick，也就是 1 回合）。键盘：空格 播放/暂停，← → 单步。</div>
+</div>
+
+<div class="card"><h2><span class="n">3</span>导出 MP4</h2>
+ <div class="row"><label>画质 <select id="res"><option value="3840x2160@60" selected>4K · 60 帧</option><option value="2560x1440@60">2K · 60 帧</option><option value="1920x1080@60">1080p · 60 帧</option><option value="1920x1080@30">1080p · 30 帧</option></select></label>
+  <label>范围 <select id="range"><option value="all">整局</option><option value="from">从当前位置到结尾</option></select></label>
+  <button id="btnExport" disabled>导出 MP4</button><button id="btnCancel" class="stop" disabled>取消</button></div>
+ <div id="expInfo" class="mut">按上面的倍率出片。</div>
+ <progress id="expBar" max="1" value="0"></progress>
+ <div class="row"><button id="btnShare" class="sec" style="display:none">存到相册 / 分享</button><a id="dl" class="file" style="display:none">下载 MP4</a></div>
+</div>
+
+<div class="card"><h2>日志</h2><textarea id="log" readonly></textarea></div>
+</div>
+<script src="../sim.js?v=23"></script>
+<script src="../engine.js?v=23"></script>
+<script src="../data.js?v=23"></script>
+<script src="viewer.js?v=1"></script>
+</body></html>
