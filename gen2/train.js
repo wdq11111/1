@@ -4,8 +4,8 @@
 const VER = window.GEN2_VER, $ = (id) => document.getElementById(id), GE = window.GE;
 const B = 64;
 const CFG = {
-  bcEpochs: 2, bcLr: 2e-4, bcLrMin: 1e-5, bcWarm: 300, bcClip: 2, valEvery: 2000, botEvery: 10000, valBatches: 32,
-  rlGames: 64, rlLr: 1e-4, rlLrMin: 1e-5, rlRounds: 2000, rlFrozen: 20, rlClip: 0.5, eps: 0.2, vcoef: 0.5, lambda: 0.9, topFrac: 0.25, epochs: 2,
+  bcEpochs: 0.5, bcLr: 3e-4, bcLrMin: 1e-5, bcWarm: 300, bcClip: 2, valEvery: 1000, botEvery: 5000, valBatches: 32,
+  rlGames: 64, rlLr: 1e-4, rlLrMin: 1e-5, rlRounds: 120, rlFrozen: 10, rlClip: 0.5, eps: 0.2, vcoef: 0.5, lambda: 0.9, topFrac: 0.25, epochs: 2,
   evalEvery: 10, evalGames: 64, promote: 0.6, poolMax: 3, tau: 0.999, saveSecs: 180,
 };
 const TEST = /[?&]test=1/.test(location.search);      // 只给开发自测用：极小的模型、极短的流程
@@ -108,7 +108,7 @@ async function restoreOrCreate() {
   }
   M = null;
 }
-function phaseName() { return !M ? '准备中' : M.phase === 'bc' ? '第 1 阶段 · 模仿高手' : '第 2 阶段 · 自我对弈'; }
+function phaseName() { return !M ? '准备中' : M.phase === 'bc' ? '第 1 阶段 · 模仿高手' : M.phase === 'done' ? '训练完成' : '第 2 阶段 · 自我对弈'; }
 
 // ---------- 训练 ----------
 let lastDone = Promise.resolve(), lastYield = 0;
@@ -124,17 +124,13 @@ async function start() {
   try {
     if (!M) {
       if (TEST) { await buildEngine('T'); M = newMeta('T'); } else {
-      setLine('测速，选模型大小…');
-      const sp = await bench('M'); log('测速：M 档约 ' + fmt(sp) + ' 样本/秒');
-      let name = 'M'; if (sp < 150) { name = 'S'; const s2 = await bench('S'); log('M 档太慢，换 S 档：约 ' + fmt(s2) + ' 样本/秒'); }
-      else await buildEngine('M');
-      M = newMeta(name); }
+      await buildEngine('S'); M = newMeta('S'); log('快速版：S 档模型，模仿半遍数据，自我对弈 ' + CFG.rlRounds + ' 轮后自动停'); }
     }
     M.running = true; M.epochSamples = DATA.epochSamples; M.bcTarget = TEST ? 60 : Math.ceil(CFG.bcEpochs * DATA.epochSamples / B);
     await put('meta', M); RUN.t0 = performance.now(); RUN.lastSave = Date.now();
-    while (RUN.on && !RUN.stopping) { if (M.phase === 'bc') await bcLoop(); else await rlRound(); }
+    while (RUN.on && !RUN.stopping && M.phase !== 'done') { if (M.phase === 'bc') await bcLoop(); else if (M.round >= CFG.rlRounds) { M.phase = 'done'; log('训练完成：自我对弈 ' + M.round + ' 轮'); } else await rlRound(); }
   } catch (e) { crash('训练出错：' + (e.message || e) + (e.stack ? '\n' + e.stack : '')); return; }
-  RUN.on = false; M.running = false; await save('暂停'); $('btnRun').textContent = '继续训练'; $('status').textContent = '已暂停'; setLine(''); wake(false); render();
+  RUN.on = false; M.running = false; const fin = M.phase === 'done'; await save(fin ? '训练完成' : '暂停'); $('btnRun').textContent = fin ? '已练完' : '继续训练'; $('btnRun').disabled = fin; $('status').textContent = fin ? '练完了' : '已暂停'; setLine(''); wake(false); render();
 }
 function stop() { if (!RUN.on) return; RUN.stopping = true; $('btnRun').disabled = true; $('btnRun').textContent = '正在停…'; setTimeout(() => { $('btnRun').disabled = false; }, 1500); }
 
@@ -242,9 +238,9 @@ function render() {
   if (!M) { $('progL').textContent = RUN.line || (DATA ? '点“开始训练”：先测速选模型，然后模仿高手，学完自动进自我对弈。' : '—'); $('prog').style.width = '0'; return; }
   let p = 0, rem = NaN;
   if (M.phase === 'bc') { p = M.step / Math.max(1, M.bcTarget); if (RUN.speed > 0) rem = (M.bcTarget - M.step) * B / RUN.speed; }
-  else p = M.round / CFG.rlRounds;
+  else p = M.phase === 'done' ? 1 : M.round / CFG.rlRounds;
   $('prog').style.width = (Math.min(1, p) * 100).toFixed(2) + '%';
-  $('progL').textContent = RUN.line || (M.phase === 'bc' ? '模仿进度 ' + (p * 100).toFixed(1) + '%' : '第 ' + M.round + ' 轮 · 对手池 ' + (M.poolN || 1) + ' 个');
+  $('progL').textContent = RUN.line || (M.phase === 'bc' ? '模仿进度 ' + (p * 100).toFixed(1) + '%' : M.phase === 'done' ? '练完了，可以去“观看”看它下，或者导出权重' : '自我对弈 第 ' + M.round + ' / ' + CFG.rlRounds + ' 轮 · 对手池 ' + (M.poolN || 1) + ' 个');
   $('progR').textContent = M.phase === 'bc' && RUN.on ? '还要约 ' + dur(rem) : (M.secs ? '累计 ' + dur(M.secs) : '');
   $('sSpeed').textContent = RUN.speed ? fmt(RUN.speed) : '—';
   const v = M.hist.val[M.hist.val.length - 1];
@@ -342,7 +338,7 @@ async function main() {
     startWorker(); await loadData();
     if (!navigator.gpu) throw Error('这个浏览器没有 WebGPU');
     await restoreOrCreate();
-    $('btnRun').disabled = false; $('btnRun').textContent = M ? '继续训练' : '开始训练'; $('status').textContent = M ? '已暂停' : '还没开始';
+    const fin = M && M.phase === 'done'; $('btnRun').disabled = !!fin; $('btnRun').textContent = fin ? '已练完' : M ? '继续训练' : '开始训练'; $('status').textContent = fin ? '练完了' : M ? '已暂停' : '还没开始';
     render();
     if (M && M.running) { log('上次没停就关了（或出错刷新），自动接着练'); start(); }
   } catch (e) { log('✖ ' + (e.message || e)); $('status').textContent = '没法开始'; setLine(e.message || String(e)); }
