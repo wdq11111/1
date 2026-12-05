@@ -62,7 +62,7 @@ function memEstimate(cfg, B) {
 // ---------- WGSL ----------
 const HDR = `struct Dims { B: u32, hh: u32, ww: u32, hw: u32, M: u32, nch: u32, mc: u32, eoff: u32, denom: f32, invB: f32, vw: f32, vb: f32 };
 struct Lay { w: u32, b: u32, w2: u32, b2: u32, w3: u32, w4: u32, z0: u32, z1: u32 };
-struct AU { lr: f32, c1: f32, c2: f32, clip: f32, b1: f32, b2: f32, eps: f32, n: u32 };
+struct AU { lr: f32, c1: f32, c2: f32, clip: f32, b1: f32, b2: f32, eps: f32, n: u32, split: u32, z0: u32, z1: u32, z2: u32 };
 struct EU { a: f32, n: u32, z0: u32, z1: u32 };
 `;
 function declare(decls) {
@@ -230,8 +230,9 @@ const headF = (C) => HDR + declare([LU, ['PO', 'r'], ['Wt', 'r'], ['D1', 'rw'], 
 var<workgroup> sh: array<f32, 64>;
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j: u32) {
-  let b = wg.x; var s = Wt[L.b + j];
-  for (var i = 0u; i < I; i = i + 1u) { s = s + PO[b * I + i] * Wt[L.w + i * 64u + j]; }
+  let b = wg.x; let vp = bitcast<f32>(L.z0); var s = 0.0;       // vp：价值头读主干特征的强度（v22 默认 0 = 只读全局标量；1 = v21）
+  if (vp != 0.0) { for (var i = 0u; i < I; i = i + 1u) { s = s + PO[b * I + i] * Wt[L.w + i * 64u + j]; } s = s * vp; }
+  s = s + Wt[L.b + j];
   var zo = 0.0;      // 全局标量（SM 里 f32）：一路进 d1 的预激活，一路直连输出
   for (var k = 0u; k < ${NSV}u; k = k + 1u) { let sc = bitcast<f32>(SM[b * ${SMW}u + ${SCB}u + k]); s = s + sc * Wt[L.w3 + k * 64u + j]; zo = zo + sc * Wt[L.w4 + k]; }
   let d = max(s, 0.0); D1[b * 64u + j] = d; sh[j] = d * Wt[L.w2 + j];
@@ -291,7 +292,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) j
   workgroupBarrier();
   for (var i = j; i < I; i = i + 64u) {
     var s = 0.0; for (var q = 0u; q < 64u; q = q + 1u) { s = s + sh[q] * Wt[L.w + i * 64u + q]; }
-    DPO[b * I + i] = s * D.vb;      // vb：价值头回传进主干的比例（头自己的参数总是满强度学）
+    DPO[b * I + i] = s * D.vb * bitcast<f32>(L.z0);      // vb：价值头回传进主干的比例；× vp（前向乘了 vp，链式法则；vp = 0 时主干完全不受价值影响）
   }
 }`;
 // v21 全局标量两个张量的梯度：vs[k,j] = Σ_b s[b,k]·DP1[b,j]；vo[k] = Σ_b s[b,k]·DP2[b]（s 从 SM 里读，不是连续数组，所以单独一个内核）
@@ -305,11 +306,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var b = 0u; b < D.B; b = b + 1u) { s = s + bitcast<f32>(SM[b * ${SMW}u + ${SCB}u + k]) * DP2[b]; } G[L.w4 + k] = s; }
 }`;
 // 全连接层的权重梯度：dW[i,o] = Σ_b X[b,i]·Dd[b,o]，db[o] = Σ_b Dd[b,o]
-const denseW = (I, O) => HDR + declare([DU, LU, ['X', 'r'], ['DD', 'r'], ['G', 'rw']]) + `const I = ${I}u; const O = ${O}u;
+const denseW = (I, O, vpScaled) => HDR + declare([DU, LU, ['X', 'r'], ['DD', 'r'], ['G', 'rw']]) + `const I = ${I}u; const O = ${O}u;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
-  if (idx < I * O) { let i = idx / O; let o = idx % O; var s = 0.0; for (var b = 0u; b < D.B; b = b + 1u) { s = s + X[b * I + i] * DD[b * O + o]; } G[L.w + idx] = s; }
+  if (idx < I * O) { let i = idx / O; let o = idx % O; var s = 0.0; for (var b = 0u; b < D.B; b = b + 1u) { s = s + X[b * I + i] * DD[b * O + o]; } G[L.w + idx] = s${vpScaled ? ' * bitcast<f32>(L.z0)' : ''}; }
   else if (idx < I * O + O) { let o = idx - I * O; var s = 0.0; for (var b = 0u; b < D.B; b = b + 1u) { s = s + DD[b * O + o]; } G[L.b + o] = s; }
 }`;
 // 池化的反传（逐元素）：out = [out] + 掩码·d均值/格数 + (最大值位置 ? d最大值 : 0)，可选 relu 门控
@@ -353,15 +354,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   }
 }`;
 const isBad = (x) => `((bitcast<u32>(${x}) & 0x7f800000u) == 0x7f800000u)`;
-const K_SSQ = (n) => HDR + declare([['G', 'r'], ['SP', 'rw']]) + `
+// 梯度平方和，分两段：[0, split) 是主干 + 策略头，[split, n) 是价值头（v22 起两段各自裁剪，价值头的梯度不再影响策略的步长）
+const K_SSQ = (n, split) => HDR + declare([['G', 'r'], ['SP', 'rw']]) + `
 var<workgroup> red: array<f32, 256>;
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-  var s = 0.0;
-  for (var i = gid.x; i < ${n}u; i = i + nw.x * 256u) { let g = G[i]; s = s + g * g; }
+  var s = 0.0; var t = 0.0;
+  for (var i = gid.x; i < ${n}u; i = i + nw.x * 256u) { let g = G[i]; if (i < ${split}u) { s = s + g * g; } else { t = t + g * g; } }
   red[li] = s; workgroupBarrier();
   for (var st = 128u; st > 0u; st = st >> 1u) { if (li < st) { red[li] = red[li] + red[li + st]; } workgroupBarrier(); }
   if (li == 0u) { SP[wg.x] = red[0]; }
+  workgroupBarrier(); red[li] = t; workgroupBarrier();
+  for (var st = 128u; st > 0u; st = st >> 1u) { if (li < st) { red[li] = red[li] + red[li + st]; } workgroupBarrier(); }
+  if (li == 0u) { SP[${NCH}u + wg.x] = red[0]; }
 }`;
 const K_FIN = HDR + declare([DU, ['SP', 'r'], ['PA', 'r'], ['GN', 'rw'], ['MET', 'rw'], ['D1', 'r'], ['V', 'r']]) + `
 var<workgroup> red: array<f32, 256>;
@@ -369,22 +374,23 @@ fn rsum(li: u32) -> f32 { workgroupBarrier(); for (var st = 128u; st > 0u; st = 
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) li: u32) {
   var s0 = 0.0; if (li < ${NCH}u) { s0 = SP[li]; } red[li] = s0; let ss = rsum(li);
+  var s1 = 0.0; if (li < ${NCH}u) { s1 = SP[${NCH}u + li]; } red[li] = s1; let sv = rsum(li);
   var a = 0.0; for (var b = li; b < D.B; b = b + 256u) { a = a + PA[b * 2u]; } red[li] = a; let pol = rsum(li);
   var c = 0.0; for (var b = li; b < D.B; b = b + 256u) { c = c + PA[b * 2u + 1u]; } red[li] = c; let val = rsum(li);
   var na = 0.0; for (var i = li; i < D.B * 64u; i = i + 256u) { if (D1[i] > 0.0) { na = na + 1.0; } } red[li] = na; let nact = rsum(li);     // 诊断：d1 的 64 个单元有多少是活的
   var av = 0.0; for (var b = li; b < D.B; b = b + 256u) { av = av + abs(V[b]); } red[li] = av; let sav = rsum(li);                            // 诊断：价值输出的平均绝对值（≈0 说明输出恒定）
   if (li == 0u) {
-    let gn = sqrt(ss); let bad = ${isBad('gn')} || ${isBad('pol')} || ${isBad('val')};
-    GN[0] = gn; GN[1] = select(0.0, 1.0, bad);
-    if (bad) { MET[4] = MET[4] + 1.0; } else { MET[0] = MET[0] + pol; MET[1] = MET[1] + val; MET[2] = MET[2] + gn; MET[3] = MET[3] + 1.0; MET[5] = MET[5] + nact / f32(D.B * 64u); MET[6] = MET[6] + sav / f32(D.B); }
+    let gn = sqrt(ss); let gv = sqrt(sv); let bad = ${isBad('gn')} || ${isBad('gv')} || ${isBad('pol')} || ${isBad('val')};
+    GN[0] = gn; GN[1] = select(0.0, 1.0, bad); GN[2] = gv;
+    if (bad) { MET[4] = MET[4] + 1.0; } else { MET[0] = MET[0] + pol; MET[1] = MET[1] + val; MET[2] = MET[2] + gn; MET[3] = MET[3] + 1.0; MET[5] = MET[5] + nact / f32(D.B * 64u); MET[6] = MET[6] + sav / f32(D.B); MET[7] = MET[7] + gv; }
   }
 }`;
 const K_ADAM = HDR + declare([['A', 'u', 'AU'], ['GN', 'r'], ['G', 'r'], ['W', 'rw'], ['M1', 'rw'], ['M2', 'rw']]) + `
 ${GRID}
   if (GN[1] != 0.0) { return; }
-  let sc = min(1.0, A.clip / (GN[0] + 1e-6));
+  let sc = min(1.0, A.clip / (GN[0] + 1e-6)); let sv = min(1.0, A.clip / (GN[2] + 1e-6));     // 主干+策略、价值头各自按自己的梯度范数裁剪
   for (var i = gid.x; i < A.n; i = i + nw.x * 256u) {
-    let g = G[i] * sc;
+    let g = G[i] * select(sc, sv, i >= A.split);
     let m = A.b1 * M1[i] + (1.0 - A.b1) * g; let v = A.b2 * M2[i] + (1.0 - A.b2) * g * g;
     M1[i] = m; M2[i] = v; W[i] = W[i] - A.lr * A.c1 * m / (sqrt(v * A.c2) + A.eps);
   }
@@ -414,8 +420,9 @@ class Engine {
   static async create(device, cfg, Bcap) { const e = new Engine(device, cfg, Bcap); await e._build(); return e; }
   constructor(device, cfg, Bcap) {
     this.dev = device; this.cfg = Object.assign({}, cfg); this.Bcap = Bcap; this.lay = layout(cfg); this.n = this.lay.n; this.nc = inC(cfg);
+    this.split = this.lay.net.d1.w.off;     // 价值头参数（d1、d2、vs、vo）在布局里是连续的最后一段 [split, n)
     this.bytes = 0; this.buffers = []; this.t = 0; this.pipes = new Map(); this._si = 0; this._pending = null; this.dead = false;
-    this.vw = 1; this.vb = 1;     // 价值损失权重 / 价值头回传进主干的比例（setValueCfg 设置）
+    this.vw = 1; this.vb = 1; this.vp = 1;     // 价值损失权重 / 价值头回传进主干的比例（setValueCfg 设置）
   }
   _buf(bytes, usage) {
     const size = Math.max(16, Math.ceil(bytes / 16) * 16);
@@ -446,7 +453,7 @@ class Engine {
     // 参数 / 梯度 / Adam
     this.W = this._buf(this.n * S); this.G = this._buf(this.n * S); this.M1 = this._buf(this.n * S); this.M2 = this._buf(this.n * S);
     this.WE = this._buf(this.n * S); this.WT = this._buf(this.n * S);
-    this.bD = this._uni(48); this.bA = this._uni(32); this.bE = this._uni(16);
+    this.bD = this._uni(48); this.bA = this._uni(48); this.bE = this._uni(16);
     const act = () => this._buf(M * C * S);
     this.XC = this._buf(M * this.nc * S); this.SM = this._buf(B * SMW * S); this.MK = this._buf(M * S); this.NB = this._buf(M * 9 * S);
     this.h0 = act();
@@ -456,7 +463,7 @@ class Engine {
     this.DP1 = this._buf(B * 64 * S); this.DP2 = this._buf(B * S); this.DPO = this._buf(B * 2 * C * S); this.DGB = this._buf(B * C * S); this.DPG = this._buf(B * 2 * C * S);
     this.PA = this._buf(B * 2 * S);
     const kmax = Math.max(...[net.stem, ...net.blocks.flatMap(b => [b.c1, b.c2]), net.ph, net.pol].map(c => (c.k * c.k * c.cin + 1) * c.cout));
-    this.PT = this._buf(NCH * kmax * S); this.SP = this._buf(NCH * S); this.GN = this._buf(4 * S); this.MET = this._buf(8 * S);
+    this.PT = this._buf(NCH * kmax * S); this.SP = this._buf(2 * NCH * S); this.GN = this._buf(4 * S); this.MET = this._buf(8 * S);
     this.EV = this._buf(2 * EVN * 4 * S);
     this.stage = [0, 1, 2].map(() => this._buf(32, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST));
     // 每层的偏移量（常量，写一次）
@@ -465,6 +472,7 @@ class Engine {
     for (const c of convs) c.u = layU(c.w.off, c.b.off);
     for (const b of net.blocks) if (b.gp) b.gp.u = layU(b.gp.w.off, b.gp.b.off);
     net.d1.u = layU(net.d1.w.off, net.d1.b.off, net.d2.w.off, net.d2.b.off, net.vs.off, net.vo.off); net.d2.u = layU(net.d2.w.off, net.d2.b.off);
+    dev.queue.writeBuffer(net.d1.u, 24, new Float32Array([this.vp]));      // Lay.z0 = vp（f32）
     // ---- 命令表 ----
     const F = [], T = [], E = [], self = this;
     const ceil = (a, b) => Math.ceil(a / b), ew = (d, c) => [Math.min(ceil(d.M * c, 256), 16384)];
@@ -506,7 +514,7 @@ class Engine {
     // 反传
     await op(T, lossKernel(false), [this.bD, this.LG, this.SM, this.NB, this.MK, this.V, this.DL, this.PA], d => [d.B]);
     await op(T, headB(C), [this.bD, net.d1.u, this.SM, this.V, this.D1, this.W, this.DP1, this.DP2, this.DPO], d => [d.B]);
-    await op(T, denseW(2 * C, 64), [this.bD, net.d1.u, this.PO, this.DP1, this.G], () => [ceil(2 * C * 64 + 64, 64)]);
+    await op(T, denseW(2 * C, 64, true), [this.bD, net.d1.u, this.PO, this.DP1, this.G], () => [ceil(2 * C * 64 + 64, 64)]);
     await op(T, denseW(64, 1), [this.bD, net.d2.u, this.D1, this.DP2, this.G], () => [ceil(65, 64)]);
     await op(T, vsGrad, [this.bD, net.d1.u, this.SM, this.DP1, this.DP2, this.G], () => [ceil(NSV * 64 + NSV, 64)]);
     await op(T, polB(C), [this.bD, net.pol.u, this.DL, this.W, this.PH, this.gY], d => ew(d, C));
@@ -527,7 +535,7 @@ class Engine {
       await convB(T, blk.c1, this.gY, this.gX, { res: true, gate: blk.hin });
     }
     await convW(T, net.stem, this.XC, this.gX);
-    await op(T, K_SSQ(this.n), [this.G, this.SP], () => [NCH]);
+    await op(T, K_SSQ(this.n, this.split), [this.G, this.SP], () => [NCH]);
     await op(T, K_FIN, [this.bD, this.SP, this.PA, this.GN, this.MET, this.D1, this.V], () => [1]);
     await op(T, K_ADAM, [this.bA, this.GN, this.G, this.W, this.M1, this.M2], () => [Math.min(ceil(this.n, 256), 4096)]);
     await op(T, K_EMA, [this.bE, this.GN, this.W, this.WE], () => [Math.min(ceil(this.n, 256), 4096)]);
@@ -551,7 +559,12 @@ class Engine {
     this.dev.queue.writeBuffer(this.W, 0, flat); this.dev.queue.writeBuffer(this.WE, 0, flat);     // 平均权重从当前权重开始
   }
   setEma(flat) { if (!flat) throw Error('平均权重大小不匹配'); this.dev.queue.writeBuffer(this.WE, 0, this._padFlat(Float32Array.from(flat), '平均权重')); }
-  setValueCfg(vw, vb) { this.vw = isFinite(vw) && vw >= 0 ? +vw : 1; this.vb = isFinite(vb) && vb >= 0 ? +vb : 1; }
+  // vw：价值损失权重；vb：价值梯度回传进主干的比例；vp：价值头读主干特征的强度（0 = 只读全局标量）
+  setValueCfg(vw, vb, vp) {
+    const ok = (x) => isFinite(x) && x >= 0;
+    this.vw = ok(vw) ? +vw : 1; this.vb = ok(vb) ? +vb : 1; if (vp !== undefined) this.vp = ok(vp) ? +vp : 1;
+    if (this.lay && this.lay.net.d1.u) this.dev.queue.writeBuffer(this.lay.net.d1.u, 24, new Float32Array([this.vp]));
+  }
   // 在 fn 运行期间用平均权重替换当前权重（GPU 上拷贝，命令按顺序执行，不影响训练状态）
   async withEma(fn) {
     const nb = this.n * 4; let enc = this.dev.createCommandEncoder();
@@ -599,8 +612,8 @@ class Engine {
   // 一步训练：只排队，不等 GPU。lr 已含预热/衰减；clip = 梯度范数上限
   trainStep(batch, lr, clip) {
     const d = this._dims(batch);
-    this.t++; const b1 = 0.9, b2 = 0.999, au = new ArrayBuffer(32), f = new Float32Array(au);
-    f.set([lr, 1 / (1 - Math.pow(b1, this.t)), 1 / (1 - Math.pow(b2, this.t)), clip == null ? 1 : clip, b1, b2, 1e-7]); new Uint32Array(au)[7] = this.n;
+    this.t++; const b1 = 0.9, b2 = 0.999, au = new ArrayBuffer(48), f = new Float32Array(au);
+    f.set([lr, 1 / (1 - Math.pow(b1, this.t)), 1 / (1 - Math.pow(b2, this.t)), clip == null ? 1 : clip, b1, b2, 1e-7]); new Uint32Array(au)[7] = this.n; new Uint32Array(au)[8] = this.split;
     this.dev.queue.writeBuffer(this.bA, 0, au);
     const dec = Math.min(EMA_DECAY, (1 + this.t) / (10 + this.t)), eu = new ArrayBuffer(16); new Float32Array(eu)[0] = 1 - dec; new Uint32Array(eu)[1] = this.n;
     this.dev.queue.writeBuffer(this.bE, 0, eu);
@@ -612,7 +625,7 @@ class Engine {
     const st = this.stage[this._si++ % 3], enc = this.dev.createCommandEncoder();
     enc.copyBufferToBuffer(this.MET, 0, st, 0, 32); this.dev.queue.submit([enc.finish()]);
     this.dev.queue.writeBuffer(this.MET, 0, new Float32Array(8));
-    const prom = st.mapAsync(GPUMapMode.READ).then(() => { const a = new Float32Array(st.getMappedRange().slice(0)); st.unmap(); const k = Math.max(1, a[3]); return { pol: a[0] / k, val: a[1] / k, gnorm: a[2] / k, steps: a[3], bad: a[4], act: a[5] / k, absV: a[6] / k }; });
+    const prom = st.mapAsync(GPUMapMode.READ).then(() => { const a = new Float32Array(st.getMappedRange().slice(0)); st.unmap(); const k = Math.max(1, a[3]); return { pol: a[0] / k, val: a[1] / k, gnorm: a[2] / k, steps: a[3], bad: a[4], act: a[5] / k, absV: a[6] / k, gnV: a[7] / k }; });
     const prev = this._pending; this._pending = prom;
     if (wait) { if (prev) await prev; this._pending = null; return prom; }
     return prev ? prev : null;
