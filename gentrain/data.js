@@ -162,28 +162,42 @@ function trainLogp(g, p, logits, k, hh, ww, a) {
     if (pass === 1) { const t = (a / 8) | 0, r = (t / P) | 0, c = t - r * P; return logits[((k * hh + r) * ww + c) * 8 + (a & 7)] - (mx + Math.log(sum)); }
   }
 }
+// 王城危险度（0 = 安全，1 = 很危险）：王城 6 步（曼哈顿）以内的敌方格子里，(兵力 − 2×距离 − 王城兵力) 的最大值 / 20。
+// 只用来算训练奖励（守家奖励），不是模型的输入，所以可以用真实局面
+function homeDanger(g, p) {
+  const gp = g.generals[p]; if (gp < 0) return 1;
+  const W = g.W, gr = (gp / W) | 0, gc = gp - gr * W, ga = g.army[gp]; let worst = 0;
+  for (let i = 0; i < g.n; i++) { const o = g.owner[i]; if (o < 0 || o === p) continue; const r = (i / W) | 0, c = i - r * W, d = Math.abs(r - gr) + Math.abs(c - gc); if (d > 6) continue; const t = g.army[i] - 2 * d - ga; if (t > worst) worst = t; }
+  return Math.min(1, worst / 20);
+}
 // GAE(λ)，γ = 1，只有终局奖励（赢 +1 输 −1）：δ_i = V_{i+1} − V_i，最后一步 δ = z − V。只算带 lp 的走法（模型下的），bot 的走法 adv = NaN。
 // 算完把这一批所有优势标准化（均值 0、标准差 1）。返回 { n, mean, std }（标准化前）
-function computeAdvantages(recs, lambda) {
-  const all = [];
+// beta > 0：加“守家奖励”（势函数 Φ = −王城危险度）：每步多一项 beta·(Φ_下一步 − Φ_这一步)，让敌军在家门口越聚越多的走法吃亏、化解威胁的走法得分
+function computeAdvantages(recs, lambda, beta) {
+  const all = []; beta = beta || 0; let nDanger = 0;
   for (const R of recs) {
     if (!R.lp || R.winner < 0) continue; const N = R.nmoves; R.adv = new Float32Array(N).fill(NaN);
     for (let p = 0; p < 2; p++) {
       const idx = []; for (let k = 0; k < N; k++) if (R.mv[5 * k] === p && R.lp[k] === R.lp[k]) idx.push(k);
       if (!idx.length) continue; const z = p === R.winner ? 1 : -1; let A = 0;
-      for (let j = idx.length - 1; j >= 0; j--) { const k = idx[j], vN = j + 1 < idx.length ? R.val[idx[j + 1]] : z, delta = vN - R.val[k]; A = delta + lambda * A; R.adv[k] = A; all.push(A); }
+      for (let j = idx.length - 1; j >= 0; j--) {
+        const k = idx[j], last = j + 1 >= idx.length, vN = last ? z : R.val[idx[j + 1]], ph = R.phi ? R.phi[k] : 0, phN = last || !R.phi ? ph : R.phi[idx[j + 1]];
+        if (ph < 0) nDanger++;
+        const delta = vN - R.val[k] + beta * (phN - ph); A = delta + lambda * A; R.adv[k] = A; all.push(A);
+      }
     }
   }
   let mean = 0, sd = 0; for (const a of all) mean += a; mean /= Math.max(1, all.length); for (const a of all) sd += (a - mean) ** 2; sd = Math.sqrt(sd / Math.max(1, all.length));
   for (const R of recs) if (R.adv) for (let k = 0; k < R.adv.length; k++) if (R.adv[k] === R.adv[k]) R.adv[k] = (R.adv[k] - mean) / (sd + 1e-6);
-  return { n: all.length, mean, std: sd };
+  return { n: all.length, mean, std: sd, danger: all.length ? nDanger / all.length : 0 };
 }
 // 对局记录 → 和人类回放一样的紧凑结构（GIO.prepare 的输出），可以直接喂给 Sampler 训练
-function makeRecord(base, moves, winner, id, lps, vals) {
+function makeRecord(base, moves, winner, id, lps, vals, phis) {
   const mv = Int16Array.from(moves);
   const R = { id, w: base.w, h: base.h, stars: [0, 0], winner, usernames: ['self', 'self'], generals: base.generals.slice(), mountains: base.mountains, cities: base.cities,
     cityArmies: base.cityArmies, mv, nmoves: mv.length / 5, afks: [], selfPlay: 1 };
-  if (lps) { R.lp = Float32Array.from(lps); R.val = Float32Array.from(vals); }      // 每步：旧策略 log 概率（训练掩码、温度 1）和下这步时自己模型的价值估计；bot 的步是 NaN
+  if (lps) { R.lp = Float32Array.from(lps); R.val = Float32Array.from(vals); }
+  if (phis) R.phi = Float32Array.from(phis);         // 每步：下这步时自己王城的 Φ = −危险度（守家奖励用）      // 每步：旧策略 log 概率（训练掩码、温度 1）和下这步时自己模型的价值估计；bot 的步是 NaN
   return R;
 }
 // 批量对局：engA 下每局的 aSide 那一方（第 i 局 aSide = i % 2，两边轮换），engB 下另一方。engA === engB 时是自我对弈（一次推理两边一起算）。
@@ -199,7 +213,7 @@ async function playGames(engA, engB, recs, nGames, o) {
   for (let i = 0; i < nGames; i++) { const base = recs[(rng() * recs.length) | 0], g = new GIO.Game(base);
     const aSide = i % 2, pl = (p) => (same || p === aSide ? engA : engB), bst = [0, 1].map(p => pl(p).isBot ? pl(p).newState() : null);
     const rec = o.record || o.recordAll;
-    games.push({ i, base, g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], aSide, bst, a: [-1, -1], lp: [NaN, NaN], v: [NaN, NaN], moves: rec ? [] : null, lps: rec ? [] : null, vals: rec ? [] : null, ticks: 0 }); }
+    games.push({ i, base, g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], aSide, bst, a: [-1, -1], lp: [NaN, NaN], v: [NaN, NaN], moves: rec ? [] : null, lps: rec ? [] : null, vals: rec ? [] : null, phis: rec ? [] : null, ticks: 0 }); }
   const batches = new Map(), getBatch = (eng) => { let b = batches.get(eng); if (!b) { b = newBatch(eng.Bcap, NCx); batches.set(eng, b); } return b; };
   async function run(eng, req, temp, hh, ww) {
     if (eng.isBot) { for (const [s, p] of req) { s.a[p] = eng.act(s.bst[p], s.g, p, s.mem[p], rng); s.lp[p] = NaN; s.v[p] = NaN; } return; }
@@ -228,7 +242,7 @@ async function playGames(engA, engB, recs, nGames, o) {
     for (const s of act) {
       const g = s.g;
       if (s.moves) { const first = g.turn % 2 === 0 ? 0 : 1;      // 和 playTick 同样的先后顺序记下来，回放时结果完全一样
-        for (const p of [first, 1 - first]) if (s.a[p] >= 0) { const d = GIO.decodeAction(g.W, s.a[p]); s.moves.push(p, d.s, d.e, d.f, g.turn); s.lps.push(s.lp[p]); s.vals.push(s.v[p]); } }
+        for (const p of [first, 1 - first]) if (s.a[p] >= 0) { const d = GIO.decodeAction(g.W, s.a[p]); s.moves.push(p, d.s, d.e, d.f, g.turn); s.lps.push(s.lp[p]); s.vals.push(s.v[p]); s.phis.push(-homeDanger(g, p)); } }
       GIO.playTick(g, s.a, s.hist); s.ticks++;
     }
     if (o.onProgress) await o.onProgress(tick);
@@ -238,7 +252,7 @@ async function playGames(engA, engB, recs, nGames, o) {
     const g = s.g, me = s.aSide; let winner = -1;
     if (g.over()) { winner = g.deaths.indexOf(0) >= 0 ? 1 : 0; (winner === me) ? res.winA++ : res.loseA++; }
     else { let my = 0, op = 0; for (let i = 0; i < g.n; i++) { if (g.owner[i] === me) my += g.army[i]; else if (g.owner[i] >= 0) op += g.army[i]; } (my > op) ? res.timeoutAhead++ : res.timeoutBehind++; }
-    const rec = s.moves && (winner >= 0 || o.recordAll) ? makeRecord(s.base, s.moves, winner, 'sp-' + (o.seed || 7) + '-' + s.i, s.lps, s.vals) : null;
+    const rec = s.moves && (winner >= 0 || o.recordAll) ? makeRecord(s.base, s.moves, winner, 'sp-' + (o.seed || 7) + '-' + s.i, s.lps, s.vals, s.phis) : null;
     res.games.push({ winner, aSide: me, ticks: s.ticks, rec, g: o.recordAll ? g : undefined }); res.ticks += s.ticks;
   }
   res.ticks = Math.round(res.ticks / Math.max(1, nGames)); return res;
@@ -268,6 +282,6 @@ function parseWeights(json) {
   return { cfg, meta: o.meta || {}, arch: o.cfg && o.cfg.arch, weights, legacy };
 }
 
-const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, playGames, makeRecord, pickMove, trainLogp, computeAdvantages, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
+const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, playGames, makeRecord, pickMove, trainLogp, computeAdvantages, homeDanger, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
 if (typeof module !== 'undefined' && module.exports) module.exports = GD; else root.GD = GD;
 })(typeof self !== 'undefined' ? self : this);
