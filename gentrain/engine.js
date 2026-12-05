@@ -12,16 +12,18 @@
  */
 (function (root) {
 'use strict';
-const P = 26, NC = 19, NCF = 42, NSV = 9, SCB = 26, SPO = SCB + NSV, SMW = SPO + 1, INV = 0xffffffff, NCH = 64, PPO_EPS = 0.2;     // SPO：PPO 旧策略 NLL 的位置（存 nllOld+1，0 = 普通模仿）     // SCB：SM 里价值头标量的起点；NSV：标量个数（要和 sim.js 一致）
+const P = 26, NC = 19, NCF = 42, NCF2 = 52, NSV = 9, SCB = 26, SPO = SCB + NSV, SMW = SPO + 1, INV = 0xffffffff, NCH = 64, PPO_EPS = 0.2;     // SPO：PPO 旧策略 NLL 的位置（存 nllOld+1，0 = 普通模仿）     // SCB：SM 里价值头标量的起点；NSV：标量个数（要和 sim.js 一致）
 const PRESETS = {
   tiny: { C: 24, N: 2 }, mid: { C: 32, N: 3 }, small: { C: 48, N: 4 }, medium: { C: 64, N: 6 }, large: { C: 96, N: 8 },
   // 全局池化（KataGo 式）：在这些残差块后把全图均值+最大值经全连接加回每个格子，让每个格子都能看到整张地图
   midg: { C: 32, N: 3, gp: [1, 2] }, deep: { C: 32, N: 6, gp: [2, 5] }, deep48: { C: 48, N: 6, gp: [2, 5] },
   // v16：规则特征（上一步走子、涨兵节奏、记忆、路程等）+ 全局池化
   f32: { C: 32, N: 6, gp: [2, 5], feat: 1 }, f48: { C: 48, N: 8, gp: [3, 7], feat: 1 },
-  f64: { C: 64, N: 8, gp: [3, 7], feat: 1 }, f96: { C: 96, N: 10, gp: [3, 6, 9], feat: 1 }
+  f64: { C: 64, N: 8, gp: [3, 7], feat: 1 }, f96: { C: 96, N: 10, gp: [3, 6, 9], feat: 1 },
+  // v26：再加 10 个“判断”输入（王城危险度、回防路线、能吃的格子、城值不值得打、扩张前沿、薄弱边界、进攻路线等，见 sim.js buildObsF2）
+  f32d: { C: 32, N: 6, gp: [2, 5], feat: 2 }, f48d: { C: 48, N: 8, gp: [3, 7], feat: 2 }, f64d: { C: 64, N: 8, gp: [3, 7], feat: 2 }
 };
-const inC = (cfg) => cfg && cfg.feat ? NCF : NC;       // 输入通道数
+const inC = (cfg) => !cfg || !cfg.feat ? NC : cfg.feat === 2 ? NCF2 : NCF;       // 输入通道数
 
 // ---------- 参数布局（顺序与 v14 的 TF.js model.getWeights() 完全一致，旧存档可直接载入）----------
 function layout(cfg) {
@@ -692,6 +694,6 @@ class Engine {
   destroy() { this.dead = true; for (const b of this.buffers) { try { b.destroy(); } catch (e) {} } this.buffers = []; this.bytes = 0; }
 }
 
-const GEngine = { P, NC, NCF, NSV, SCB, SPO, PPO_EPS, inC, SMW, EMA_DECAY, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
+const GEngine = { P, NC, NCF, NCF2, NSV, SCB, SPO, PPO_EPS, inC, SMW, EMA_DECAY, PRESETS, layout, paramCount, initWeights, memEstimate, createDevice, Engine, mulberry32, _kernels: { convKernel, convWKernel, lossKernel } };
 if (typeof module !== 'undefined' && module.exports) module.exports = GEngine; else root.GEngine = GEngine;
 })(typeof self !== 'undefined' ? self : this);

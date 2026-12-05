@@ -4,7 +4,7 @@
 const GIO = root.GIO || require('./sim.js');
 const GE = root.GEngine || require('./engine.js');
 const { P, NT, NC, NCF, NA } = GIO, SMW = GE.SMW, SCB = GE.SCB, SPO = GE.SPO, mulberry32 = GE.mulberry32;
-if (GE.NCF !== NCF) throw Error('sim.js 和 engine.js 的规则特征通道数不一致');
+if (GE.NCF !== NCF || GE.NCF2 !== GIO.NCF2) throw Error('sim.js 和 engine.js 的规则特征通道数不一致（请强制刷新页面）');
 if (GE.NSV !== GIO.NSV) throw Error('sim.js 和 engine.js 的价值头标量个数不一致');
 const DR = [-1, 1, 0, 0], DC = [0, 0, -1, 1];
 function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
@@ -29,7 +29,11 @@ class Sampler {
     // maxTake：每局最多取这么多个样本就换一局（随机起点）。这样任何时刻池子里各对局所处的阶段分布都一样，
     // 不会出现“一批对局同时开局 → 损失骤降又慢慢回升”的来回摆动（刷新续跑后也一样）。0 = 不限（验证集用，保持同一套题）
     this.maxTake = o.maxTake | 0;
-    this.feat = !!o.feat; this.nc = this.feat ? NCF : NC;      // feat：规则特征（42 通道）
+    this.feat = o.feat === 2 ? 2 : o.feat ? 1 : 0; this.nc = GIO.ncOf(this.feat);      // feat：0 旧 19 通道 / 1 规则特征 42 / 2 规则特征 + 判断 52
+    // v26 数据增强与清洗（只给训练用的人类数据，验证集不开）：
+    // aug：每换一局随机做一种对称变换（4 种翻转/旋转；正方形裁剪档再加 4 种转置，共 8 种），同一局棋变成不同的局面
+    // clean：输家最后 60 tick 的走法不学（快输时多是乱走/送死），自己王城有危险的局面（高手怎么回防）权重 ×3
+    this.aug = !!o.aug; this.tailCut = o.clean ? 60 : 0; this.defW = o.clean ? 3 : 1;
     // ppo：自我对弈记录（带 lp/adv）→ 只取有优势值的走法，w = 优势（可正可负），SM 里存旧策略 NLL；denom = 样本数。learnBotWin：bot 赢的走法当普通模仿也学
     this.ppo = !!o.ppo; this.learnBotWin = !!o.learnBotWin;
     const crop = o.crop !== false, G = {};
@@ -39,7 +43,9 @@ class Sampler {
   // first：池子刚建（训练开始或刷新续跑后）时的第一批游标。若设了 maxTake，就让它们像“已经取过一部分样本”一样
   // 随机多走一段，这样从第一批起各对局所处阶段的分布就和稳定状态一样，不会一续跑就偏开局（损失骤降）
   _newCursor(grp, first) {
-    const R = grp.recs[(this.rng() * grp.recs.length) | 0], rp = new GIO.Replay(R, this.feat); this.epochGames++;
+    let R = grp.recs[(this.rng() * grp.recs.length) | 0];
+    if (this.aug) R = GIO.transformRec(R, (this.rng() * (grp.crop[0] === grp.crop[1] ? 8 : 4)) | 0);     // 宽高裁剪档不同时不转置（转置后宽高对调，放不进这一档）
+    const rp = new GIO.Replay(R, this.feat); this.epochGames++;
     let skip = (this.rng() * (R.nmoves / 2.5)) | 0; rp.taken = 0;     // 随机起点，打散阶段
     if (first && this.maxTake) {
       const perTick = Math.max(0.05, this.p * R.nmoves / Math.max(1, rp.last)), age = this.rng() * this.maxTake;
@@ -68,9 +74,11 @@ class Sampler {
           const r = (s / W) | 0, c = s - r * W, dir = (lab >> 1) & 3, rr = r + DR[dir], cc = c + DC[dir];
           if (rr < 0 || rr >= g.H || cc < 0 || cc >= W) return;           // 目标格出了地图（等价于旧版合法掩码检查）
           const xs = x.subarray(k * hw * NC, (k + 1) * hw * NC);
-          const sc = feat ? GIO.buildObsF(g, p, mem, hist, xs, true, ww) : GIO.buildObs(g, p, mem, xs, true, ww);
+          const sc = GIO.buildObsAny(feat, g, p, mem, hist, xs, true, ww);
           const o = k * SMW; writeMovable(g, p, sm, o + 4, ww); GIO.valueScalars(g, p, sc, smf, o + SCB);
           const win = (p === rp.R.winner); let w = (rp.R.onlyP != null && p !== rp.R.onlyP) ? 0 : win ? 1 : self.loserW;     // onlyP：只学这一方的走法（自我对弈里对 bot 的局，默认不学 bot 的）
+          if (self.tailCut && !win && t > rp.last - self.tailCut) w = 0;          // 输家快输前那一段不学
+          if (self.defW > 1 && w > 0 && homeDanger(g, p) > 0) w *= self.defW;    // 家门口有敌军压境：加重学怎么回防
           if (self.ppo) { if (adv === adv) { w = adv; smf[o + SPO] = 1 - rp.R.lp[mk]; } else w = 1; }        // PPO 样本：存 nllOld + 1（lp 是旧策略的 log 概率）
           sm[o] = (r * ww + c) * 8 + (lab & 7); smf[o + 1] = w; smf[o + 2] = win ? 1 : -1; smf[o + 3] = g.H * W;
           wsum += w; k++; got = true; rp.taken++;
@@ -98,7 +106,7 @@ function chooseFromLogits(row, rng, temp) {      // row: 已加掩码的 logits�
 }
 async function playVsRandom(eng, recs, nGames, o) {
   o = o || {}; const rng = mulberry32(o.seed || 5), maxTick = o.maxTick || 1000, temp = o.temp == null ? 1 : o.temp, games = [];
-  const feat = !!(eng.cfg && eng.cfg.feat), NC = feat ? NCF : GIO.NC, upd = feat ? GIO.updateMemF : GIO.updateMem;
+  const feat = GIO.featOf(eng.cfg), NC = GIO.ncOf(feat), upd = feat ? GIO.updateMemF : GIO.updateMem;
   for (let i = 0; i < nGames; i++) { const R = recs[(rng() * recs.length) | 0]; const g = new GIO.Game(R); games.push({ g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], side: i % 2 }); }
   const maskU8 = new Uint8Array(NA), res = { win: 0, lose: 0, timeoutAhead: 0, timeoutBehind: 0, ticks: 0, n: nGames }, cap = eng.Bcap, batch = newBatch(cap, NC), row = new Float32Array(NA);
   for (let tick = 0; tick < maxTick; tick++) {
@@ -109,7 +117,7 @@ async function playVsRandom(eng, recs, nGames, o) {
       const part = act.slice(s0, s0 + cap), B = part.length;
       batch.x.fill(0, 0, B * hw * NC); batch.sm.fill(0, 0, B * SMW);
       part.forEach((s, k) => { upd(s.g, 0, s.mem[0]); upd(s.g, 1, s.mem[1]); const xs = batch.x.subarray(k * hw * NC, (k + 1) * hw * NC);
-        const sc = feat ? GIO.buildObsF(s.g, s.side, s.mem[s.side], s.hist, xs, true, ww) : GIO.buildObs(s.g, s.side, s.mem[s.side], xs, true, ww);
+        const sc = GIO.buildObsAny(feat, s.g, s.side, s.mem[s.side], s.hist, xs, true, ww);
         batch.smf[k * SMW + 3] = s.g.H * s.g.W; GIO.valueScalars(s.g, s.side, sc, batch.smf, k * SMW + SCB); });
       batch.B = B; batch.hh = hh; batch.ww = ww;
       const out = await eng.predict(batch);
@@ -206,23 +214,21 @@ function makeRecord(base, moves, winner, id, lps, vals, phis) {
 // 返回 { games: [{ winner, aSide, ticks, rec }], winA, loseA, timeoutAhead, timeoutBehind, n, ticks }（结果都从 A 的角度）
 async function playGames(engA, engB, recs, nGames, o) {
   o = o || {}; const rng = mulberry32(o.seed || 7), maxTick = o.maxTick || 1000, tA = o.temp == null ? 1 : o.temp, tB = o.tempB == null ? tA : o.tempB, same = engA === engB;
-  const engs = [engA, engB].filter(e => !e.isBot), feat = engs.length ? !!(engs[0].cfg && engs[0].cfg.feat) : true, NCx = feat ? NCF : GIO.NC;
   const upd = GIO.updateMemF;      // 整张更新记忆：规则特征模型和 bot 要用敌方记忆；旧模型只读其中的山/城，和训练时的结果一样
-  if (engs.length === 2 && !same && !!(engB.cfg && engB.cfg.feat) !== feat) throw Error('两个模型的输入不一样（一个有规则特征，一个没有），不能互打');
   const games = [];
   for (let i = 0; i < nGames; i++) { const base = recs[(rng() * recs.length) | 0], g = new GIO.Game(base);
     const aSide = i % 2, pl = (p) => (same || p === aSide ? engA : engB), bst = [0, 1].map(p => pl(p).isBot ? pl(p).newState() : null);
     const rec = o.record || o.recordAll;
     games.push({ i, base, g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], aSide, bst, a: [-1, -1], lp: [NaN, NaN], v: [NaN, NaN], moves: rec ? [] : null, lps: rec ? [] : null, vals: rec ? [] : null, phis: rec ? [] : null, ticks: 0 }); }
-  const batches = new Map(), getBatch = (eng) => { let b = batches.get(eng); if (!b) { b = newBatch(eng.Bcap, NCx); batches.set(eng, b); } return b; };
+  const batches = new Map(), getBatch = (eng) => { let b = batches.get(eng); if (!b) { b = newBatch(eng.Bcap, GIO.ncOf(GIO.featOf(eng.cfg))); batches.set(eng, b); } return b; };     // 两个模型输入可以不一样（各用各的通道）
   async function run(eng, req, temp, hh, ww) {
     if (eng.isBot) { for (const [s, p] of req) { s.a[p] = eng.act(s.bst[p], s.g, p, s.mem[p], rng); s.lp[p] = NaN; s.v[p] = NaN; } return; }
-    const cap = eng.Bcap, hw = hh * ww, batch = getBatch(eng);
+    const cap = eng.Bcap, hw = hh * ww, batch = getBatch(eng), feat = GIO.featOf(eng.cfg), NCx = batch.nc;
     for (let s0 = 0; s0 < req.length; s0 += cap) {
       const part = req.slice(s0, s0 + cap), B = part.length;
       batch.x.fill(0, 0, B * hw * NCx); batch.sm.fill(0, 0, B * SMW);
       for (let k = 0; k < B; k++) { const s = part[k][0], p = part[k][1], xs = batch.x.subarray(k * hw * NCx, (k + 1) * hw * NCx);
-        const sc = feat ? GIO.buildObsF(s.g, p, s.mem[p], s.hist, xs, true, ww) : GIO.buildObs(s.g, p, s.mem[p], xs, true, ww);
+        const sc = GIO.buildObsAny(feat, s.g, p, s.mem[p], s.hist, xs, true, ww);
         batch.smf[k * SMW + 3] = s.g.H * s.g.W; GIO.valueScalars(s.g, p, sc, batch.smf, k * SMW + SCB);
         if (o.debugObs) o.debugObs(s, p); }
       batch.B = B; batch.hh = hh; batch.ww = ww;
@@ -259,14 +265,14 @@ async function playGames(engA, engB, recs, nGames, o) {
 }
 
 // ---------------- 权重文件（和 v14 同一种格式：gio-imitation-v1；旧结构 arch v2-mask，规则特征模型 arch v3-feat、输入 42 通道）----------------
-const ARCH = 'v2-mask', ARCH_F = 'v3-feat';
-const archOf = (cfg) => cfg && cfg.feat ? ARCH_F : ARCH;
+const ARCH = 'v2-mask', ARCH_F = 'v3-feat', ARCH_J = 'v4-judge';      // v4-judge：v26 判断特征模型（f48d 等），输入 52 通道
+const archOf = (cfg) => { const f = GIO.featOf(cfg); return f === 2 ? ARCH_J : f ? ARCH_F : ARCH; };
 function f32ToB64(f) { const u8 = new Uint8Array(f.buffer, f.byteOffset, f.byteLength);
   if (typeof Buffer !== 'undefined') return Buffer.from(u8).toString('base64');
   let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
 function b64ToF32(b) { let u8; if (typeof Buffer !== 'undefined') u8 = new Uint8Array(Buffer.from(b, 'base64')); else { const s = atob(b); u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); }
   return new Float32Array(u8.buffer, u8.byteOffset, u8.byteLength / 4); }
-function cleanCfg(cfg) { const c = { name: cfg.name, C: cfg.C, N: cfg.N }; if (cfg.gp && cfg.gp.length) c.gp = cfg.gp.slice(); if (cfg.feat) c.feat = 1; return c; }
+function cleanCfg(cfg) { const c = { name: cfg.name, C: cfg.C, N: cfg.N }; if (cfg.gp && cfg.gp.length) c.gp = cfg.gp.slice(); if (cfg.feat) c.feat = cfg.feat === 2 ? 2 : 1; return c; }
 function snapToJson(snap, cfg, meta) {
   return JSON.stringify({ format: 'gio-imitation-v1', cfg: Object.assign(cleanCfg(cfg), { arch: archOf(cfg) }), meta: meta || {}, input: { P, NC: GE.inC(cfg) }, weights: snap.w.map(w => ({ shape: w.shape, data: f32ToB64(w.data) })) });
 }
@@ -276,12 +282,13 @@ function parseWeights(json) {
   const o = typeof json === 'string' ? JSON.parse(json) : json;
   if (!o || o.format !== 'gio-imitation-v1') throw Error('不是本工具导出的权重文件');
   if (o.cfg && o.cfg.arch === ARCH_F) o.cfg.feat = 1;
+  if (o.cfg && o.cfg.arch === ARCH_J) o.cfg.feat = 2;
   const cfg = cleanCfg(o.cfg), lay = GE.layout(cfg), nT = lay.tensors.length, legacy = o.weights.length === nT - lay.nNew;
   if (o.weights.length !== nT && !legacy) throw Error('权重个数不匹配：文件 ' + o.weights.length + ' vs 模型 ' + nT);
   const weights = o.weights.map((w, i) => { if (JSON.stringify(w.shape) !== JSON.stringify(lay.tensors[i].shape)) throw Error('第 ' + i + ' 个权重形状不匹配'); return b64ToF32(w.data); });
   return { cfg, meta: o.meta || {}, arch: o.cfg && o.cfg.arch, weights, legacy };
 }
 
-const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, playGames, makeRecord, pickMove, trainLogp, computeAdvantages, homeDanger, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
+const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, playGames, makeRecord, pickMove, trainLogp, computeAdvantages, homeDanger, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, ARCH_J, archOf };
 if (typeof module !== 'undefined' && module.exports) module.exports = GD; else root.GD = GD;
 })(typeof self !== 'undefined' ? self : this);

@@ -1,7 +1,7 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v25';
+const VERSION = 'v26';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
@@ -24,7 +24,7 @@ function refreshButtons() {
   $('btnStop').disabled = !T.running || busy; $('btnBench').disabled = !gpu || !hasData || run || busy;
   $('btnPlay').disabled = !T.eng || !hasData || run || busy; $('btnPlayBot').disabled = $('btnPlay').disabled; $('btnExport').disabled = !T.eng || run || busy; $('btnSave').disabled = !T.eng || run || busy;
   $('btnRL').disabled = !gpu || !hasData || run || busy || (!T.eng && !T.hasCkpt); $('btnRLRef').disabled = !T.eng || run || busy; $('btnRLStop').disabled = !T.running || busy;
-  for (const id of [...SETTING_IDS, 'dataFile', 'maxGames', 'impFile', 'btnClear', 'btnCached']) $(id).disabled = run || busy;
+  for (const id of [...SETTING_IDS, 'dataFile', 'maxGames', 'impFile', 'btnClear', 'btnCached', 'btnHF']) $(id).disabled = run || busy;
 }
 function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.ver = VERSION; return o; }
 function applySettings(o) {
@@ -38,7 +38,7 @@ const currentCfg = () => { const k = $('preset').value; return Object.assign({ n
 function lrAt(step, base, total) { const w = 100; if (step < w) return base * (step + 1) / w; const p = Math.min(1, (step - w) / Math.max(1, total - w)); return base * (0.1 + 0.9 * 0.5 * (1 + Math.cos(Math.PI * p))); }
 function showModelInfo() {
   const cfg = currentCfg(), bs = batchSize(), n = GEngine.paramCount(cfg), mem = GEngine.memEstimate(cfg, Math.max(bs, VAL_BS)) / MB;
-  $('modelInfo').innerHTML = '参数 ' + (n / 1e4).toFixed(1) + ' 万 · 卷积 ' + (2 * cfg.N + 2) + ' 层' + (cfg.gp ? ' · 全局池化在第 ' + cfg.gp.map(x => x + 1).join('、') + ' 块后' : '') + ' · 输入 ' + GEngine.inC(cfg) + ' 通道' + (cfg.feat ? '（含规则特征）' : '') + ' · GPU 缓冲约 ' + mem.toFixed(0) + ' MB（批 ' + bs + '）' + (mem > 900 ? ' <span class="bad">太大，请减小批大小</span>' : '');
+  $('modelInfo').innerHTML = '参数 ' + (n / 1e4).toFixed(1) + ' 万 · 卷积 ' + (2 * cfg.N + 2) + ' 层' + (cfg.gp ? ' · 全局池化在第 ' + cfg.gp.map(x => x + 1).join('、') + ' 块后' : '') + ' · 输入 ' + GEngine.inC(cfg) + ' 通道' + (cfg.feat === 2 ? '（规则特征 + 10 个判断）' : cfg.feat ? '（含规则特征）' : '') + ' · GPU 缓冲约 ' + mem.toFixed(0) + ' MB（批 ' + bs + '）' + (mem > 900 ? ' <span class="bad">太大，请减小批大小</span>' : '');
 }
 
 // ---------- GPU ----------
@@ -92,18 +92,47 @@ async function loadGames(file, maxGames) {
   if (buf && recs.length < maxGames) { try { recs.push(GIO.prepare(JSON.parse(buf))); } catch (e) {} }
   return recs;
 }
+// 已载入的对局 → 划分训练/验证（按整局的 id 哈希，合并公开数据后原来的对局仍在原来那一边）
+function setData(recs, t0) {
+  D.all = recs; const sp = GD.splitByGame(recs, 0.05); D.train = sp.train; D.val = sp.val;
+  D.trainMoves = D.train.reduce((s, r) => s + r.nmoves, 0); let mv = 0, minStar = 1e9, nHF = 0;
+  for (const r of recs) { mv += r.nmoves; minStar = Math.min(minStar, r.stars[0], r.stars[1]); if (r.hf) nHF++; }
+  $('dataInfo').innerHTML = '<span class="ok">已载入 ' + recs.length + ' 局</span>' + (nHF ? '（其中公开高手数据 ' + nHF + ' 局）' : '') + '（训练 ' + D.train.length + ' / 验证 ' + D.val.length + '，按整局划分），共 ' + (mv / 1e6).toFixed(2) + ' 百万步走子，双方星级最低 ' + minStar + (t0 ? '，用时 ' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒' : '');
+  log('数据：' + recs.length + ' 局' + (nHF ? '（公开数据 ' + nHF + '）' : '') + '，训练 ' + D.train.length + '，验证 ' + D.val.length); hfButton();
+}
+// ---------- v26：公开高手数据（Hugging Face strakammm/generals_io_replays，Apache-2.0）----------
+// 双方都 ≥ 55 星、分出胜负的 12209 局，已转成和自己抓的数据同样的格式。下载一次后存在本机，开着的话每次载入数据都会自动合并（按对局 id 去重）
+const HF_URL = 'data/hf_games.jsonl.gz?v=1', useHF = () => !!lsGet('gio_hf');
+function hfButton() { const b = $('btnHF'); if (b) b.textContent = useHF() ? '公开高手数据：已合并（点这里去掉）' : '合并公开高手数据（1.2 万局）'; }
+async function hfRecs() {
+  let d = null; try { d = await idbGet('hf'); } catch (e) {}
+  if (!d || !d.buf) {
+    $('dataInfo').textContent = '下载公开高手数据中…（约 30 MB，只下载一次）';
+    const r = await fetch(HF_URL); if (!r.ok) throw Error('下载失败 HTTP ' + r.status);
+    d = { buf: await r.arrayBuffer(), at: Date.now() }; try { await idbPut('hf', d); } catch (e) { log('公开数据没能存到本机（下次还要重新下载）：' + (e.message || e)); }
+  }
+  const recs = await loadGames(new File([d.buf], 'hf_games.jsonl.gz'), 1e9); for (const r of recs) r.hf = 1; return recs;
+}
+function mergeInto(recs, extra) { const seen = new Set(recs.map(r => r.id)); let add = 0; for (const r of extra) if (!seen.has(r.id)) { seen.add(r.id); recs.push(r); add++; } return add; }
 async function loadData(f) {
   setBusy(true); let ok = false;
   try {
-    const t0 = performance.now(), recs = await loadGames(f, parseInt($('maxGames').value) || 20000);
+    const t0 = performance.now(); let recs = f ? await loadGames(f, parseInt($('maxGames').value) || 20000) : [];
+    if (useHF()) { try { const add = mergeInto(recs, await hfRecs()); log('合并公开高手数据：新增 ' + add + ' 局'); } catch (e) { log('⚠ 公开数据没合并上：' + (e.message || e)); } }
     if (!recs.length) throw Error('文件里没有读到对局');
-    D.all = recs; const sp = GD.splitByGame(recs, 0.05); D.train = sp.train; D.val = sp.val;
-    D.trainMoves = D.train.reduce((s, r) => s + r.nmoves, 0); const mv = recs.reduce((s, r) => s + r.nmoves, 0);
-    const minStar = Math.min.apply(null, recs.map(r => Math.min(r.stars[0], r.stars[1])));
-    $('dataInfo').innerHTML = '<span class="ok">已载入 ' + recs.length + ' 局</span>（训练 ' + D.train.length + ' / 验证 ' + D.val.length + '，按整局划分），共 ' + (mv / 1e6).toFixed(2) + ' 百万步走子，双方星级最低 ' + minStar + '，用时 ' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒';
-    log('数据载入完成：' + recs.length + ' 局，训练 ' + D.train.length + '，验证 ' + D.val.length); ok = true;
+    setData(recs, t0); ok = true;
   } catch (e) { $('dataInfo').innerHTML = '<span class="bad">载入失败：' + esc(e.message || e) + '</span>'; log('载入失败：' + (e.message || e)); }
   setBusy(false); return ok;
+}
+async function onHF() {
+  if (useHF()) {        // 去掉公开数据
+    try { localStorage.removeItem('gio_hf'); } catch (e) {}
+    if (D.all.length) setData(D.all.filter(r => !r.hf)); hfButton(); log('已去掉公开高手数据'); refreshButtons(); return;
+  }
+  lsSet('gio_hf', 1); setBusy(true);
+  try { const t0 = performance.now(), recs = D.all.slice(), add = mergeInto(recs, await hfRecs()); if (!recs.length) throw Error('没有读到对局'); setData(recs, t0); log('合并公开高手数据：新增 ' + add + ' 局（以后载入数据会自动合并）'); }
+  catch (e) { try { localStorage.removeItem('gio_hf'); } catch (e2) {} $('dataInfo').innerHTML = '<span class="bad">公开数据合并失败：' + esc(e.message || e) + '</span>'; log('公开数据合并失败：' + (e.message || e)); hfButton(); }
+  setBusy(false);
 }
 async function onDataFile(ev) {
   const f = ev.target.files[0]; if (!f) return; const ok = await loadData(f); ev.target.value = '';
@@ -115,7 +144,7 @@ async function onDataFile(ev) {
 }
 async function loadCachedData(restoreLimit) {
   let d = null; try { d = await idbGet('data'); } catch (e) {}
-  if (!d) { log('本机没有缓存的训练数据，请先选择文件'); return false; }
+  if (!d) { if (useHF()) return await loadData(null); log('本机没有缓存的训练数据，请先选择文件'); return false; }     // 只用公开数据也能自动续跑
   if (restoreLimit) $('maxGames').value = d.maxGames || 20000;
   const ok = await loadData(new File([d.buf], d.name)); D.cached = ok;
   if (ok && !restoreLimit) { d.maxGames = parseInt($('maxGames').value) || 20000; try { await idbPut('data', d); } catch (e) {} }
@@ -230,9 +259,9 @@ async function trainLoop() {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
     applyValueCfg(); const vc = valueCfg();       // 重建过引擎也要重新设
-    const feat = !!T.cfg.feat;
+    const feat = GIO.featOf(T.cfg);
     // 同时推进 256 局；每局最多取 96 个样本就换一局（随机起点），对局阶段的分布从头到尾保持不变，和验证集接近
-    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
+    const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat, aug: true, clean: true });     // v26：旋转/翻转增强 + 清洗（输家最后一段不学，回防局面加重）
     const saved = await checkpoint(true);       // 先存一次，之后出错才能自动续跑
     const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, mode: 'train', settings: getSettings(), ver: VERSION }));
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');
@@ -404,8 +433,8 @@ async function rlLoop() {
   try {
     heartbeat('自我对弈开始'); startWatchdog(); await startWake();
     await ensureCapacity(bs); applyValueCfg();
-    const feat = !!T.cfg.feat, maps = D.train, evalMaps = D.val.length ? D.val : D.train;
-    const human = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
+    const feat = GIO.featOf(T.cfg), maps = D.train, evalMaps = D.val.length ? D.val : D.train;
+    const human = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat, aug: true, clean: true });
     const saved = await checkpoint(true);
     autoSet(Object.assign(autoGet() || {}, { on: saved && D.cached && !T.stopRequested ? 1 : 0, mode: 'rl', settings: getSettings(), ver: VERSION }));
     const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
@@ -464,10 +493,10 @@ async function onBench() {
   setBusy(true);
   try {
     const bs = batchSize(), sets = {};
-    for (const feat of [false, true]) {          // 两种输入各 4 批（同一个种子 → 同样的局面和裁剪）
+    for (const feat of [0, 1, 2]) {          // 三种输入各 4 批（同一个种子 → 同样的局面和裁剪）
       const S = new GD.Sampler(D.train, { seed: 9, feat }), bl = [], t0 = performance.now();
       for (let i = 0; i < 4; i++) bl.push(S.nextBatch(bs, GD.newBatch(bs, S.nc)));
-      sets[feat ? 1 : 0] = { bl, ms: (performance.now() - t0) / 4 };
+      sets[feat] = { bl, ms: (performance.now() - t0) / 4 };
     }
     const batches = sets[0].bl;
     log('测速：批 ' + bs + '，每个模型用同样 4 批真实数据（裁剪 ' + batches.map(b => b.hh + '×' + b.ww).join('、') + '），预热 3 步后连续训练约 2 秒，结果不含 CPU 采样。CPU 采样一批：旧输入 ' + sets[0].ms.toFixed(1) + ' ms，规则特征 ' + sets[1].ms.toFixed(1) + ' ms。');
@@ -479,7 +508,7 @@ async function onBench() {
       let eng = null;
       try {
         eng = await GEngine.Engine.create(T.dev, cfg, bs);
-        const batches = sets[cfg.feat ? 1 : 0].bl;
+        const batches = sets[GIO.featOf(cfg)].bl;
         for (let i = 0; i < 3; i++) eng.trainStep(batches[i % 4], 1e-4, 1);
         await eng.finish();
         let n = 0; const t0 = performance.now();
@@ -492,7 +521,7 @@ async function onBench() {
       await sleep(50);
     }
     $('benchOut').innerHTML = rows.length ? '<table><tr><th>模型</th><th>结构</th><th>参数</th><th>ms/步</th><th>样本/秒</th><th>GPU MB</th></tr>' + rows.map(r =>
-      '<tr><td>' + r.name + '</td><td>' + r.cfg.C + '×' + r.cfg.N + (r.cfg.gp ? '+池化' : '') + (r.cfg.feat ? '+规则' : '') + '</td><td>' + (r.n / 1e4).toFixed(1) + '万</td><td>' + r.ms.toFixed(1) + '</td><td><b>' + r.sps.toFixed(0) + '</b></td><td>' + r.mb.toFixed(0) + '</td></tr>').join('') + '</table><div class="mut">批 ' + bs + '。实际训练还要加上 CPU 采样（和 GPU 并行）、验证和存档，通常会低一些。</div>' : '';
+      '<tr><td>' + r.name + '</td><td>' + r.cfg.C + '×' + r.cfg.N + (r.cfg.gp ? '+池化' : '') + (r.cfg.feat === 2 ? '+判断' : r.cfg.feat ? '+规则' : '') + '</td><td>' + (r.n / 1e4).toFixed(1) + '万</td><td>' + r.ms.toFixed(1) + '</td><td><b>' + r.sps.toFixed(0) + '</b></td><td>' + r.mb.toFixed(0) + '</td></tr>').join('') + '</table><div class="mut">批 ' + bs + '。实际训练还要加上 CPU 采样（和 GPU 并行）、验证和存档，通常会低一些。</div>' : '';
   } catch (e) { log('✖ 测速出错：' + (e.message || e)); }
   finally { setBusy(false); }
 }
@@ -580,9 +609,10 @@ function drawChart() {
 async function main() {
   for (const k of ['gio_backend', 'gio_v13_speed', 'gio_v13_recovery', 'gio_load_cached']) { try { localStorage.removeItem(k); } catch (e) {} }   // v13/v14 的旧设置，已不再使用
   for (const id of SETTING_IDS) $(id).addEventListener('input', () => { editedSettings.add(id); lsSet('gio_ui', getSettings()); showModelInfo(); if (id === 'vW' || id === 'vRead' || id === 'vBack') applyValueCfg(); });
-  const ui = lsGet('gio_ui'); if (ui && !/^v(1[6-9]|2\d)$/.test(ui.ver || '')) delete ui.preset;      // 从 v15 或更早升级：用新的默认模型
+  const ui = lsGet('gio_ui'); if (ui && !/^v(2[6-9]|[3-9]\d)$/.test(ui.ver || '')) delete ui.preset;      // 从 v25 或更早升级：默认换成 v26 的守家版 f48d
   applySettings(ui);
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
+  $('btnHF').onclick = () => onHF().catch(e => log('公开数据：' + e.message)); hfButton();
   $('btnTrain').onclick = onTrain; $('btnResume').onclick = () => onResume(false); $('btnBench').onclick = onBench;
   $('btnStop').onclick = () => { T.stopRequested = true; T.running = false; autoOff(); refreshButtons(); log('正在停止：等 GPU 做完已排队的几步，然后存档…'); };
   $('btnPlay').onclick = onPlay; $('btnPlayBot').onclick = onPlayBot; $('btnRL').onclick = () => onRL(false); $('btnRLRef').onclick = onRLRef; $('btnRLStop').onclick = () => $('btnStop').onclick(); $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => checkpoint(false); $('btnClear').onclick = onClear;

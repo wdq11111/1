@@ -138,9 +138,9 @@ async function runGame(base, sameMap) {
       const a = [-1, -1], val = [NaN, NaN], hh = GD.bucketOf(g.H), ww = GD.bucketOf(g.W), hw = hh * ww, groups = new Map();
       for (let p = 0; p < 2; p++) { const s = sides[p]; if (s.kind === 'model') { if (!groups.has(s.model)) groups.set(s.model, []); groups.get(s.model).push(p); } }
       for (const [m, ps] of groups) {
-        const feat = !!m.cfg.feat, NC = feat ? GIO.NCF : GIO.NC; let b = batches.get(m); if (!b) { b = GD.newBatch(m.eng.Bcap, NC); batches.set(m, b); }
+        const feat = GIO.featOf(m.cfg), NC = GIO.ncOf(feat); let b = batches.get(m); if (!b) { b = GD.newBatch(m.eng.Bcap, NC); batches.set(m, b); }
         b.x.fill(0, 0, ps.length * hw * NC); b.sm.fill(0, 0, ps.length * SMW);
-        ps.forEach((p, k) => { const xs = b.x.subarray(k * hw * NC, (k + 1) * hw * NC); const sc = feat ? GIO.buildObsF(g, p, mem[p], hist, xs, true, ww) : GIO.buildObs(g, p, mem[p], xs, true, ww);
+        ps.forEach((p, k) => { const xs = b.x.subarray(k * hw * NC, (k + 1) * hw * NC); const sc = GIO.buildObsAny(feat, g, p, mem[p], hist, xs, true, ww);
           b.smf[k * SMW + 3] = g.H * g.W; GIO.valueScalars(g, p, sc, b.smf, k * SMW + SCB); });
         b.B = ps.length; b.hh = hh; b.ww = ww;
         const out = await m.eng.predict(b);
@@ -306,9 +306,9 @@ async function onRL() {
   let eng = null;
   try { eng = await rlPrepare(c); } catch (e) { log('✖ 自我对弈没能开始：' + (e.message || e)); RLV.running = false; refresh(); return; }
   try { if (navigator.wakeLock) RLV.wake = await navigator.wakeLock.request('screen'); } catch (e) {}
-  const feat = !!V.models[0].cfg.feat, lr = c.lr * Math.sqrt(c.bs / 64), rng = GEngine.mulberry32((Date.now() & 0xffff) + 7);
+  const feat = GIO.featOf(V.models[0].cfg), lr = c.lr * Math.sqrt(c.bs / 64), rng = GEngine.mulberry32((Date.now() & 0xffff) + 7);
   const realMaps = $('mapSrc').value !== 'random' && V.maps.length > 0;
-  const human = realMaps && c.human > 0 ? new GD.Sampler(V.maps, { pSample: 0.3, poolSize: 256, maxTake: 96, loserW: 0.5, seed: Date.now() & 0xffff, feat }) : null;
+  const human = realMaps && c.human > 0 ? new GD.Sampler(V.maps, { pSample: 0.3, poolSize: 256, maxTake: 96, loserW: 0.5, seed: Date.now() & 0xffff, feat, aug: true, clean: true }) : null;
   const prog = async () => { while (document.hidden && !RLV.stop) await sleep(500); await yieldNow(); };
   log('开始自我对弈（' + (c.algo === 'ppo' ? 'PPO' : '只学赢家的走法') + '）：起点 ' + RLV.refName + '；每轮 ' + c.games + ' 局（对手：' + ({ self: '自己', bot: '规则 bot', mix: '一半自己、一半规则 bot' }[c.opp] || '自己') + '，温度 ' + c.temp + (c.algo === 'ppo' && c.defend > 0 ? '，守家权重 ' + c.defend : '') + '）→ 训练 ' + c.steps + ' 步（批 ' + c.bs + '，学习率 ' + lr.toPrecision(2) + (human ? '，约 ' + Math.round(c.human * 100) + '% 的批来自人类数据' : '，没有人类数据（随机地图）') + '）；每 ' + c.evalEvery + ' 轮评估一次');
   try {

@@ -2,7 +2,7 @@
  * 规则移植自官方 generals.io-replay-utils；与 gio_sim.py 在样本级对照过。 */
 (function (root) {
 'use strict';
-const P = 26, NT = P * P, NC = 19, NCF = 42, NA = NT * 8, NSV = 9;   // 地图补到 26x26；旧模型 19 个输入通道，规则特征模型 42 个；动作 = 格子*8 + 方向*2 + 是否半兵
+const P = 26, NT = P * P, NC = 19, NCF = 42, NCF2 = 52, NA = NT * 8, NSV = 9;   // 地图补到 26x26；旧模型 19 个输入通道，规则特征模型 42 个；动作 = 格子*8 + 方向*2 + 是否半兵
 const EMPTY = -1, MOUNTAIN = -2;
 const DR = [-1, 1, 0, 0], DC = [0, 0, -1, 1];       // 方向 0上 1下 2左 3右
 
@@ -159,9 +159,9 @@ function bfs(g, mem, src, dist) {     // 已知地形上的步数距离；障碍
     if (c < W - 1) { const j = i + 1; if (dist[j] < 0 && !(ob[j] && !mc[j])) { dist[j] = d; _q[qt++] = j; } }
   }
 }
-function buildObsF(g, p, mem, hists, out, alreadyZero = false, stride = P) {
-  const sc = buildObs(g, p, mem, out, alreadyZero, stride, NCF);     // 前 19 个通道和旧模型完全一样（也算好了视野 _vis）
-  const W = g.W, H = g.H, own = g.owner, arm = g.army, T = g.turn, K = NCF, eOwn = mem.eOwn, eArmy = mem.eArmy;
+function buildObsF(g, p, mem, hists, out, alreadyZero = false, stride = P, nc = NCF) {     // nc：每格通道数（判断特征模型 = 52，前 42 个和这里一样）
+  const sc = buildObs(g, p, mem, out, alreadyZero, stride, nc);     // 前 19 个通道和旧模型完全一样（也算好了视野 _vis）
+  const W = g.W, H = g.H, own = g.owner, arm = g.army, T = g.turn, K = nc, eOwn = mem.eOwn, eArmy = mem.eArmy;
   const at = (i) => { const r = (i / W) | 0; return (r * stride + (i - r * W)) * K; };
   const hm = hists[p], cm = Math.min(hm.n, HN), he = hists[1 - p], ce = Math.min(he.n, HN), eg = mem.eGen;
   let myCities = 0; for (const c of g.cities) if (own[c] === p) myCities++;
@@ -189,6 +189,77 @@ function buildObsF(g, p, mem, hists, out, alreadyZero = false, stride = P) {
   for (let j = 0; j < ce; j++) { const k = (he.n - 1 - j) % HN, a = T - he.t[k]; if (a > 16) break; const e = he.e[k]; if (!_vis[e]) continue; const b = at(e) + 34, v = (17 - a) / 16; if (v > out[b]) out[b] = v; }
   if (eg >= 0) out[at(eg) + 35] = 1;       // 记住的敌方王城
   return sc;
+}
+
+// ---------- 判断特征（v26，“守家版” f48d / f64d）：在 42 个通道后面再加 10 个“判断”，只用看得见的和记得的信息 ----------
+// 42 家门口的敌军：离我方王城 12 步以内的敌兵（看得见的 + 记得的），√兵/10 × 越近越亮
+// 43 回防路线：威胁最大的那团敌兵到我方王城的最短路上的格子
+// 44 王城危险度（标量 0–1）：max(敌兵 − 2×路程 − 王城兵, 0)/20
+// 45 现在就能吃下的格子：相邻己方格兵力 − 1 > 它的兵力（城市/王城 1，敌方地块 0.75，空地 0.5）
+// 46 城值不值得打：已知的非己方城市，3 格内己方最大兵团打不打得下（兵/城兵，封顶 1）× 离家近
+// 47 扩张前沿：和己方地块相邻的空地
+// 48 薄弱边界：旁边敌兵 ≥ 自己的己方格子（越悬殊越亮）
+// 49 进攻路线：知道敌方王城时，我方最大兵团到敌方王城的最短路
+// 50 进攻准备度（标量）：(最大兵团 − 1) /（敌王城兵 + 路程/2 + 1）/ 2，封顶 1
+// 51 兵力对比（标量）：ln((我兵+1)/(敌兵+1))/3（总兵力排行榜上本来就看得到）
+const _dist3 = new Int16Array(NT), _dist4 = new Int16Array(NT);
+function buildObsF2(g, p, mem, hists, out, alreadyZero = false, stride = P) {
+  const K = NCF2, sc = buildObsF(g, p, mem, hists, out, alreadyZero, stride, K);     // 视野 _vis、离我方王城 _dist、离敌方王城 _dist2 都已算好
+  const W = g.W, H = g.H, n = g.n, own = g.owner, arm = g.army, eOwn = mem.eOwn, eArmy = mem.eArmy, eg = mem.eGen, gp = g.generals[p];
+  const at = (i) => { const r = (i / W) | 0; return (r * stride + (i - r * W)) * K; };
+  const ga = gp >= 0 ? arm[gp] : 0;
+  let thr = -1, thrS = 0, danger = 0, big = -1, bigA = 0;
+  for (let i = 0; i < n; i++) {
+    const o = own[i];
+    if (o === p) { if (arm[i] > bigA) { bigA = arm[i]; big = i; } continue; }
+    let ea = 0; if (_vis[i]) { if (o >= 0) ea = arm[i]; } else if (eOwn[i]) ea = eArmy[i];
+    if (ea <= 0) continue;
+    const d = _dist[i]; if (d < 0 || d > 12) continue;
+    out[at(i) + 42] = Math.min(Math.sqrt(ea) * 0.1, 4) * (1 - d / 13);
+    const s = ea - 1.5 * d; if (s > thrS) { thrS = s; thr = i; }
+    const t = ea - 2 * d - ga; if (t > danger) danger = t;
+  }
+  if (thr >= 0 && gp >= 0) { bfs(g, mem, thr, _dist3); const D = _dist3[gp];
+    if (D > 0) for (let i = 0; i < n; i++) { const a = _dist3[i], b = _dist[i]; if (a >= 0 && b >= 0 && a + b === D) out[at(i) + 43] = 1; } }
+  for (let i = 0; i < n; i++) {
+    if (own[i] !== p) continue;
+    const a = arm[i], r = (i / W) | 0, c = i - r * W; let en = 0;
+    for (let d = 0; d < 4; d++) { const rr = r + DR[d], cc = c + DC[d]; if (rr < 0 || rr >= H || cc < 0 || cc >= W) continue;
+      const j = rr * W + cc, o = own[j]; if (o === p || g.mount[j]) continue;      // 己方格的邻格都看得见
+      const ta = arm[j]; if (o >= 0 && ta > en) en = ta;
+      if (a - 1 > ta) { const v = (g.cityMask[j] || g.generals.indexOf(j) >= 0) ? 1 : o >= 0 ? 0.75 : 0.5, b = at(j) + 45; if (v > out[b]) out[b] = v; }
+      if (o === EMPTY && ta === 0 && !g.cityMask[j]) out[at(j) + 47] = 1;
+    }
+    if (en > 0 && en >= a) out[at(i) + 48] = Math.min(1, 0.3 + (en - a) / 30);
+  }
+  for (let k = 0; k < g.cities.length; k++) { const ci = g.cities[k]; if (own[ci] === p || !mem.city[ci]) continue;
+    const cost = _vis[ci] ? arm[ci] : (eOwn[ci] ? eArmy[ci] : 40), r0 = (ci / W) | 0, c0 = ci - r0 * W; let near = 0;
+    for (let r = Math.max(0, r0 - 3); r <= Math.min(H - 1, r0 + 3); r++) for (let c = Math.max(0, c0 - 3); c <= Math.min(W - 1, c0 + 3); c++) {
+      if (Math.abs(r - r0) + Math.abs(c - c0) > 3) continue; const j = r * W + c; if (own[j] === p && arm[j] > near) near = arm[j]; }
+    const d = _dist[ci], prox = d >= 0 ? Math.max(0.25, 1 - d / 40) : 0.25;
+    out[at(ci) + 46] = Math.min(1, Math.max(0, near - 1) / (cost + 1)) * prox;
+  }
+  let ready = 0;
+  if (eg >= 0 && big >= 0) { bfs(g, mem, big, _dist4); const D = _dist4[eg];
+    if (D > 0) { for (let i = 0; i < n; i++) { const a = _dist4[i], b = _dist2[i]; if (a >= 0 && b >= 0 && a + b === D) out[at(i) + 49] = 1; }
+      const est = _vis[eg] ? arm[eg] : Math.max(eArmy[eg], 1); ready = Math.min(1, (bigA - 1) / (est + D * 0.5 + 1) / 2); } }
+  const lnA = _clip(Math.log((sc[0] + 1) / (sc[2] + 1)), 3) / 3, ds = Math.min(1, danger / 20);
+  for (let r = 0; r < H; r++) for (let c = 0, b = r * stride * K; c < W; c++, b += K) { out[b + 44] = ds; out[b + 50] = ready; out[b + 51] = lnA; }
+  return sc;
+}
+// feat：0 = 旧 19 通道，1 = 规则特征 42 通道，2 = 规则特征 + 判断 52 通道
+const ncOf = (feat) => feat === 2 ? NCF2 : feat ? NCF : NC;
+const featOf = (cfg) => !cfg || !cfg.feat ? 0 : cfg.feat === 2 ? 2 : 1;
+function buildObsAny(feat, g, p, mem, hists, out, alreadyZero, stride) {
+  return feat === 2 ? buildObsF2(g, p, mem, hists, out, alreadyZero, stride) : feat ? buildObsF(g, p, mem, hists, out, alreadyZero, stride) : buildObs(g, p, mem, out, alreadyZero, stride);
+}
+// 数据增强：8 种对称（翻转/旋转）。规则对方向没有偏好，所以变换后的整局回放仍然合法。k&4 = 转置（行列互换，宽高对调）
+function transformRec(R, k) {
+  if (!k) return R;
+  const W = R.w, H = R.h, tr = k & 4, W2 = tr ? H : W, H2 = tr ? W : H;
+  const map = (i) => { let r = (i / W) | 0, c = i - r * W; if (k & 1) c = W - 1 - c; if (k & 2) r = H - 1 - r; return tr ? c * W2 + r : r * W2 + c; };
+  const mv = new Int16Array(R.mv.length); for (let i = 0; i < R.mv.length; i += 5) { mv[i] = R.mv[i]; mv[i + 1] = map(R.mv[i + 1]); mv[i + 2] = map(R.mv[i + 2]); mv[i + 3] = R.mv[i + 3]; mv[i + 4] = R.mv[i + 4]; }
+  return Object.assign({}, R, { w: W2, h: H2, generals: R.generals.map(map), mountains: R.mountains.map(map), cities: R.cities.map(map), mv, sym: k });
 }
 // 动作编码 / 解码
 function encodeAction(W, s, e, f) {
@@ -267,6 +338,6 @@ function playTick(g, acts, hists) {     // hists：可选，记录成功的走�
   g.tick();
 }
 
-const GIO = { P, NT, NC, NCF, NSV, NA, EMPTY, MOUNTAIN, prepare, Game, Replay, newMem, updateMem, updateMemF, newHist, pushHist, buildObs, buildObsF, valueScalars, buildMask, encodeAction, decodeAction, finalState, playTick, computeVis };
+const GIO = { P, NT, NC, NCF, NCF2, ncOf, featOf, buildObsF2, buildObsAny, transformRec, NSV, NA, EMPTY, MOUNTAIN, prepare, Game, Replay, newMem, updateMem, updateMemF, newHist, pushHist, buildObs, buildObsF, valueScalars, buildMask, encodeAction, decodeAction, finalState, playTick, computeVis };
 if (typeof module !== 'undefined' && module.exports) module.exports = GIO; else root.GIO = GIO;
 })(typeof self !== 'undefined' ? self : this);
