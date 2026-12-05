@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)">
+<title>将军 AI · gen2</title>
+<style>
+:root { --bg: #f6f6f4; --card: #fff; --line: rgba(0,0,0,.08); --ink: #18181a; --mut: #74747a; --soft: #efefec; --btn: #18181a; --btnInk: #fff;
+  --red: #e5484d; --blue: #3e63dd; --good: #2f9e6b; --bad: #d64545; --r: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif; color: var(--ink); background: var(--bg); -webkit-text-size-adjust: 100%; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111113; --card: #1a1a1d; --line: rgba(255,255,255,.08); --ink: #ededee; --mut: #9a9aa0; --soft: #232327; --btn: #ededee; --btnInk: #111113; } }
+* { box-sizing: border-box; } body { margin: 0; }
+.wrap { max-width: 760px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px 48px; }
+header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+header h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+.ver { font-size: 12px; color: var(--mut); border: 1px solid var(--line); border-radius: 99px; padding: 2px 8px; font-variant-numeric: tabular-nums; }
+.tabs { margin-left: auto; display: flex; background: var(--soft); border-radius: 10px; padding: 3px; }
+.tabs button, .seg button { border: 0; background: none; color: var(--mut); font: inherit; font-size: 14px; padding: 6px 14px; border-radius: 8px; cursor: pointer; }
+.tabs button.on, .seg button.on { background: var(--card); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 20px; margin-bottom: 14px; }
+.label { font-size: 13px; color: var(--mut); }
+.hero { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.hero .big { font-size: 30px; font-weight: 600; letter-spacing: -.02em; margin-top: 4px; }
+.hero .grow { flex: 1; min-width: 200px; }
+.btn { appearance: none; border: 0; border-radius: 12px; background: var(--btn); color: var(--btnInk); font: inherit; font-size: 16px; font-weight: 600; padding: 13px 26px; cursor: pointer; }
+.btn:disabled { opacity: .4; cursor: default; }
+.btn.ghost { background: var(--soft); color: var(--ink); font-weight: 500; font-size: 14px; padding: 9px 14px; border-radius: 10px; }
+.bar { height: 6px; background: var(--soft); border-radius: 99px; overflow: hidden; margin: 16px 0 8px; }
+.bar > i { display: block; height: 100%; width: 0; background: var(--ink); border-radius: 99px; transition: width .4s; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; color: var(--mut); font-variant-numeric: tabular-nums; }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+@media (max-width: 560px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+.stat .v { font-size: 22px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.stat .s { font-size: 12px; color: var(--mut); margin-top: 2px; }
+.verdict { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 4px 0 2px; }
+.verdict.good { color: var(--good); } .verdict.bad { color: var(--bad); }
+canvas.chart { width: 100%; height: 180px; display: block; margin-top: 14px; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--mut); margin-top: 6px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.line { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.line:first-child { border-top: 0; padding-top: 0; } .line:last-child { padding-bottom: 0; }
+.line .t { flex: 1; } .line .t small { display: block; color: var(--mut); font-size: 12px; margin-top: 2px; }
+details { font-size: 13px; color: var(--mut); } summary { cursor: pointer; padding: 4px 0; }
+pre#log { white-space: pre-wrap; font: 12px/1.55 ui-monospace, Menlo, monospace; color: var(--mut); max-height: 260px; overflow: auto; margin: 8px 0 0; }
+.link { background: none; border: 0; color: var(--mut); font: inherit; font-size: 13px; text-decoration: underline; cursor: pointer; padding: 0; }
+.hide { display: none !important; }
+/* 观看 */
+.board { width: 100%; aspect-ratio: 16 / 9; display: block; border-radius: 12px; background: #0f1012; }
+.ctl { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+.seg { display: inline-flex; background: var(--soft); border-radius: 10px; padding: 3px; }
+.seg button { padding: 6px 10px; font-size: 13px; }
+input[type=range] { flex: 1; min-width: 140px; accent-color: var(--ink); }
+.small { font-size: 12px; color: var(--mut); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>将军 AI</h1><span class="ver" id="ver"></span>
+    <div class="tabs"><button id="tabTrain" class="on">训练</button><button id="tabWatch">观看</button></div>
+  </header>
+
+  <section id="pTrain">
+    <div class="card">
+      <div class="hero">
+        <div class="grow"><div class="label" id="phase">准备中</div><div class="big" id="status">还没开始</div></div>
+        <button class="btn" id="btnRun" disabled>开始训练</button>
+      </div>
+      <div class="bar"><i id="prog"></i></div>
+      <div class="row"><span id="progL">—</span><span id="progR"></span></div>
+    </div>
+
+    <div class="card grid">
+      <div class="stat"><div class="label">速度</div><div class="v" id="sSpeed">—</div><div class="s" id="sSpeedU">样本 / 秒</div></div>
+      <div class="stat"><div class="label" id="sAccL">猜中高手</div><div class="v" id="sAcc">—</div><div class="s" id="sAccU">验证集 top-1</div></div>
+      <div class="stat"><div class="label">对规则 bot</div><div class="v" id="sBot">—</div><div class="s" id="sBotU">胜率</div></div>
+      <div class="stat"><div class="label">已训练</div><div class="v" id="sDone">—</div><div class="s" id="sDoneU"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="label">最近的结论</div>
+      <div class="verdict" id="verdict">—</div>
+      <div class="small" id="verdictWhy">开始训练后，每隔一段会自动评估一次。</div>
+      <canvas class="chart" id="chart"></canvas>
+      <div class="legend" id="legend"></div>
+    </div>
+
+    <div class="card">
+      <div class="line"><div class="t">数据<small id="dataInfo">读取中…</small></div><button class="btn ghost" id="btnAdd">加入我的对局</button></div>
+      <div class="line"><div class="t">模型<small id="modelInfo">—</small></div><button class="btn ghost" id="btnExport">导出</button><button class="btn ghost" id="btnImport">导入</button></div>
+      <div class="line"><div class="t">从头开始<small>清掉本机的模型和进度（导出的文件不受影响）</small></div><button class="btn ghost" id="btnReset">重来</button></div>
+    </div>
+    <details><summary>日志</summary><pre id="log"></pre></details>
+  </section>
+
+  <section id="pWatch" class="hide">
+    <div class="card">
+      <canvas class="board" id="board"></canvas>
+      <div class="ctl">
+        <span class="small">红方</span><div class="seg" id="side0"><button data-v="ai" class="on">AI</button><button data-v="bot">规则 bot</button></div>
+        <span class="small">蓝方</span><div class="seg" id="side1"><button data-v="ai">AI</button><button data-v="bot" class="on">规则 bot</button></div>
+        <button class="btn ghost" id="btnNew">开一局</button>
+      </div>
+      <div class="ctl">
+        <button class="btn ghost" id="btnPlay">播放</button>
+        <input type="range" id="seek" min="0" max="0" value="0">
+        <span class="small" id="posInfo">—</span>
+      </div>
+      <div class="ctl">
+        <div class="seg" id="speeds"><button data-v="1">×1</button><button data-v="2">×2</button><button data-v="4" class="on">×4</button><button data-v="8">×8</button><button data-v="16">×16</button></div>
+        <div class="seg" id="views"><button data-v="-1" class="on">全图</button><button data-v="0">红方视角</button><button data-v="1">蓝方视角</button></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="line"><div class="t">导出视频<small id="expInfo">先开一局。默认 4K 60 帧，按当前倍速出片。</small></div><button class="btn ghost" id="btnExp">导出 MP4</button></div>
+      <div class="bar hide" id="expBarW"><i id="expBar"></i></div>
+      <div class="ctl"><a class="btn ghost hide" id="dl" download>下载</a><button class="btn ghost hide" id="btnShare">存到相册 / 分享</button></div>
+    </div>
+  </section>
+</div>
+<input type="file" id="fileAdd" accept=".jsonl,.gz,.json,.txt" multiple class="hide">
+<input type="file" id="fileImport" accept=".json" class="hide">
+<script>
+window.GEN2_VER = '1.0.0';
+document.getElementById('ver').textContent = 'v' + window.GEN2_VER;
+for (const s of ['sim.js', 'obs.js', 'bot.js', 'nn.js', 'train.js', 'view.js']) { const e = document.createElement('script'); e.src = s + '?v=' + window.GEN2_VER; e.async = false; document.body.appendChild(e); }
+</script>
+</body>
+</html>
