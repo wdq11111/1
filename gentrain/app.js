@@ -1,7 +1,7 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v18';
+const VERSION = 'v19';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
@@ -191,6 +191,9 @@ function stopWake() { try { if (wakeLock) { wakeLock.release(); wakeLock = null;
 document.addEventListener('visibilitychange', () => { if (document.hidden && T.running) log('⚠ 页面进了后台，训练会暂停'); else if (T.running) startWake(); });
 
 // ---------- 训练 ----------
+// 用哪份权重：最近一次验证里 top-1 更高的那份（平均权重 / 当前权重）
+const rawBetter = () => { const v = T.valHist[T.valHist.length - 1]; return !!(v && v.raw1 != null && v.raw1 > v.top1); };
+const withBest = (fn) => rawBetter() ? fn() : T.eng.withEma(fn);
 function onMetrics(m) {
   if (!m) return;
   if (m.bad > 0) { T.bad = (T.bad || 0) + m.bad; log('⚠ 有 ' + m.bad + ' 步出现 NaN/Inf，GPU 跳过了这些步的更新'); if (T.bad > 16) throw Error('反复出现 NaN/Inf'); }
@@ -199,7 +202,7 @@ function onMetrics(m) {
 // 验证两次：平均权重（主要成绩，导出/对局也用它）和当前权重（对照）
 async function validate(valSet) {
   heartbeat('验证开始'); touch();
-  const cancel = () => T.stopRequested || restarting, t0 = performance.now();
+  const cancel = () => { touch(); return T.stopRequested || restarting; }, t0 = performance.now();     // 每批都告诉看门狗还在跑
   const ev = await T.eng.withEma(() => T.eng.evaluate(valSet, cancel)); if (!ev) return; touch();
   const raw = await T.eng.evaluate(valSet, cancel); if (!raw) return;
   T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc, raw1: raw.top1 });
@@ -247,7 +250,10 @@ async function trainLoop() {
         tWin = now; wStep = T.step; tSample = 0; tEnc = 0;
       }
       if (performance.now() - lastCk > CKPT_MS) { heartbeat('存档'); await checkpoint(true); lastCk = performance.now(); touch(); }
-      if (valSet && T.step % valEvery === 0 && T.running) { await validate(valSet); await checkpoint(true); lastCk = tPrev = performance.now(); sPrev = T.step; }
+      if (valSet && T.step % valEvery === 0 && T.running) {
+        heartbeat('验证前存档'); await checkpoint(true);      // 先存档：万一验证时页面挂了，续跑从这里开始，不会卡在同一段反复重来
+        await validate(valSet); await checkpoint(true); lastCk = tPrev = performance.now(); sPrev = T.step;
+      }
       await yieldNow();
     }
   } catch (e) {
@@ -342,7 +348,7 @@ async function onPlay() {
   setBusy(true); $('playOut').textContent = '对局中…';
   try {
     const pool = D.val.length ? D.val : D.train, n = parseInt($('pgames').value) || 8, temp = parseFloat($('ptemp').value), t0 = performance.now();
-    const r = await T.eng.withEma(() => GD.playVsRandom(T.eng, pool, n, { temp: isNaN(temp) ? 0.7 : temp, seed: Date.now() & 0xffff, maxTick: parseInt($('ptick').value) || 1000, onProgress: yieldNow }));
+    const r = await withBest(() => GD.playVsRandom(T.eng, pool, n, { temp: isNaN(temp) ? 0.7 : temp, seed: Date.now() & 0xffff, maxTick: parseInt($('ptick').value) || 1000, onProgress: yieldNow }));
     const msg = '模型 vs 随机：胜 ' + r.win + ' / 负 ' + r.lose + ' / 超时领先 ' + r.timeoutAhead + ' / 超时落后 ' + r.timeoutBehind + '（共 ' + r.n + ' 局，平均 ' + r.ticks + ' tick，' + ((performance.now() - t0) / 1000).toFixed(0) + ' 秒）';
     $('playOut').textContent = msg; log(msg);
   } catch (e) { $('playOut').textContent = '对局出错：' + (e.message || e); log('✖ 对局出错：' + (e.message || e)); }
@@ -356,7 +362,7 @@ async function saveFile(name, text) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
 async function onExport() {
-  try { const snap = await T.eng.snapshot(), json = GD.snapToJson({ w: snap.emaW }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: 'ema' }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
+  try { const snap = await T.eng.snapshot(), raw = rawBetter(), json = GD.snapToJson({ w: raw ? snap.w : snap.emaW }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: raw ? 'current' : 'ema' }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
     await saveFile(name, json); log('已导出 ' + name + '（' + (json.length / MB).toFixed(2) + ' MB）'); }
   catch (e) { log('导出没有完成：' + ((e && (e.message || e.code)) || e)); }
 }
@@ -380,7 +386,7 @@ function refreshStats() {
   $('sStep').textContent = T.step; $('sEpoch').textContent = (D.trainMoves ? T.samples / D.trainMoves : 0).toFixed(2);
   $('sSps').textContent = T.spsEma ? Math.round(T.spsEma) : '–'; $('sLoss').textContent = fmt(T.ema);
   const v = T.valHist[T.valHist.length - 1];
-  $('sTop1').textContent = v ? (v.top1 * 100).toFixed(1) + '%' : '–'; $('sTop5').textContent = v ? (v.top5 * 100).toFixed(1) + '%' : '–'; $('sVal').textContent = v ? (v.vAcc * 100).toFixed(1) + '%' : '–';
+  $('sTop1').textContent = v ? (Math.max(v.top1, v.raw1 || 0) * 100).toFixed(1) + '%' : '–'; $('sTop5').textContent = v ? (v.top5 * 100).toFixed(1) + '%' : '–'; $('sVal').textContent = v ? (v.vAcc * 100).toFixed(1) + '%' : '–';
   $('sMem').textContent = T.eng ? (T.eng.bytes / MB).toFixed(0) : '–';
 }
 function drawChart() {
