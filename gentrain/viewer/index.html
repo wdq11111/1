@@ -27,13 +27,13 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 </head>
 <body><div class="wrap">
 <h1>对局观看 · 录像</h1>
-<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v3</span> · <a href="../">← 回训练页</a></div>
+<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v3.1</span> · <a href="../">← 回训练页</a></div>
 
 <div class="card"><h2><span class="n">1</span>模型和地图</h2>
- <div class="row"><label class="file">导入模型 A（.json）<input id="fileA" type="file" accept=".json,application/json"></label><span id="infoA" class="mut">还没导入</span></div>
- <div class="row"><label class="file">导入模型 B（可选）<input id="fileB" type="file" accept=".json,application/json"></label><span id="infoB" class="mut">不导入就只用模型 A（可以 A 打 A，也可以 A 打随机走法）</span></div>
+ <div class="row"><label class="file">导入模型 A（.json）<input id="fileA" type="file"></label><span id="infoA" class="mut">还没导入</span></div>
+ <div class="row"><label class="file">导入模型 B（可选）<input id="fileB" type="file"></label><span id="infoB" class="mut">不导入就只用模型 A（可以 A 打 A，也可以 A 打随机走法）</span></div>
  <div class="row"><label>地图来源 <select id="mapSrc"><option value="cache">训练页缓存的对局数据</option><option value="file">选一个对局数据文件</option><option value="random">随机生成地图</option></select></label>
-  <label class="file" id="mapFileLbl" style="display:none">选择 .jsonl / .jsonl.gz<input id="mapFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label></div>
+  <label class="file" id="mapFileLbl" style="display:none">选择 .jsonl / .jsonl.gz<input id="mapFile" type="file"></label></div>
  <div id="mapInfo" class="mut">检测中…</div>
 </div>
 
@@ -83,5 +83,5 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 <script src="../engine.js?v=25"></script>
 <script src="../bot.js?v=25"></script>
 <script src="../data.js?v=25"></script>
-<script src="viewer.js?v=3"></script>
+<script src="viewer.js?v=3.1"></script>
 </body></html>
