@@ -1,12 +1,12 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v24';
+const VERSION = 'v25';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
 const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 4096, MB = 1048576;     // 验证 4096 个局面：前 2048 个和 v10 起同一套
-const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vRead', 'vBack', 'rlGames', 'rlSteps', 'rlLr', 'rlHuman', 'rlTemp', 'rlTick', 'rlEvalEvery', 'rlEvalGames', 'rlOpp', 'rlBotMoves'];
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vRead', 'vBack', 'rlGames', 'rlSteps', 'rlLr', 'rlHuman', 'rlTemp', 'rlTick', 'rlEvalEvery', 'rlEvalGames', 'rlOpp', 'rlBotMoves', 'rlAlgo', 'rlLambda'];
 const editedSettings = new Set();
 let restarting = false, wakeLock = null, wdTimer = null;
 
@@ -328,7 +328,8 @@ function rlCfg() {
   const g = (id, d, lo, hi) => { const x = parseFloat($(id).value); return isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
   return { games: Math.round(g('rlGames', 32, 2, 256)), steps: Math.round(g('rlSteps', 100, 0, 5000)), lr: g('rlLr', 1e-4, 1e-6, 1e-2), human: g('rlHuman', 0.5, 0, 1), temp: g('rlTemp', 1, 0, 3),
     maxTick: Math.round(g('rlTick', 1000, 100, 5000)), evalEvery: Math.round(g('rlEvalEvery', 5, 1, 1000)), evalGames: Math.round(g('rlEvalGames', 32, 2, 256)),
-    opp: ['self', 'bot', 'mix'].indexOf($('rlOpp').value) >= 0 ? $('rlOpp').value : 'self', learnBot: $('rlBotMoves').value === '1' };
+    opp: ['self', 'bot', 'mix'].indexOf($('rlOpp').value) >= 0 ? $('rlOpp').value : 'self', learnBot: $('rlBotMoves').value === '1',
+    algo: $('rlAlgo').value === 'win' ? 'win' : 'ppo', lambda: g('rlLambda', 0.95, 0, 1) };
 }
 const rlRate = (e) => e.win + e.lose ? (100 * e.win / (e.win + e.lose)).toFixed(0) + '%' : '–';
 function rlShow() {
@@ -408,7 +409,7 @@ async function rlLoop() {
     const saved = await checkpoint(true);
     autoSet(Object.assign(autoGet() || {}, { on: saved && D.cached && !T.stopRequested ? 1 : 0, mode: 'rl', settings: getSettings(), ver: VERSION }));
     const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
-    log('开始自我对弈：每轮 ' + c.games + ' 局（对手：' + ({ self: '自己', bot: BOT.name + (c.learnBot ? '，也学 bot 赢的走法' : '，只学模型自己赢的走法'), mix: '一半自己、一半' + BOT.name }[c.opp]) + '；温度 ' + c.temp + '，最长 ' + c.maxTick + ' tick）→ 训练 ' + c.steps + ' 步（批 ' + bs + '，学习率 ' + lr.toPrecision(2) + '，约 ' + Math.round(c.human * 100) + '% 的批来自人类数据，自我对弈的批只学赢家的走法）；每 ' + c.evalEvery + ' 轮和起点模型（第 ' + RL.refStep + ' 步）对打 ' + c.evalGames + ' 局');
+    log('开始自我对弈（' + (c.algo === 'ppo' ? 'PPO：按优势加强或减弱每一步，比值裁剪 ±' + GEngine.PPO_EPS : '只学赢家的走法') + '）：每轮 ' + c.games + ' 局（对手：' + ({ self: '自己', bot: BOT.name + (c.learnBot ? '，也学 bot 赢的走法' : '，只学模型自己赢的走法'), mix: '一半自己、一半' + BOT.name }[c.opp]) + '；温度 ' + c.temp + '，最长 ' + c.maxTick + ' tick）→ 训练 ' + c.steps + ' 步（批 ' + bs + '，学习率 ' + lr.toPrecision(2) + '，约 ' + Math.round(c.human * 100) + '% 的批来自人类数据）；每 ' + c.evalEvery + ' 轮和起点模型（第 ' + RL.refStep + ' 步）对打 ' + c.evalGames + ' 局');
     while (T.running) {
       const round = RL.round + 1, t0 = performance.now(); heartbeat('自我对弈第 ' + round + ' 轮');
       const nBot = c.opp === 'bot' ? c.games : c.opp === 'mix' ? Math.round(c.games / 2) : 0, nSelf = c.games - nBot, seed = ((Date.now() & 0xfffff) * 31 + round) | 0;
@@ -421,19 +422,23 @@ async function rlLoop() {
       r.ticks = Math.round(r.ticks / Math.max(1, r.n));
       if (!T.running || restarting) break;
       RL.buf.push(...recs); while (RL.buf.length > c.games * RL_BUF_ROUNDS) RL.buf.shift();
-      const t1 = performance.now(); let nTrain = 0;
-      if (RL.buf.length && c.steps > 0) {
-        const sp = new GD.Sampler(RL.buf, { pSample: 0.3, poolSize: 64, maxTake: 48, loserW: 0, seed: (round * 7919) & 0xffff, feat });
+      const t1 = performance.now(); let nTrain = 0, clipN = 0, ppoN = 0, advMsg = '';
+      const ppo = c.algo === 'ppo', trainRecs = ppo ? recs : RL.buf;
+      if (ppo && recs.length) { const st = GD.computeAdvantages(recs, c.lambda); advMsg = '｜PPO：' + st.n + ' 步有优势值（λ ' + c.lambda + '，标准化前均值 ' + st.mean.toFixed(3) + '、标准差 ' + st.std.toFixed(3) + '）'; }
+      if (trainRecs.length && c.steps > 0) {
+        const sp = new GD.Sampler(trainRecs, ppo ? { pSample: 0.5, poolSize: 64, maxTake: 48, seed: (round * 7919) & 0xffff, feat, ppo: true, learnBotWin: c.learnBot }
+          : { pSample: 0.3, poolSize: 64, maxTake: 48, loserW: 0, seed: (round * 7919) & 0xffff, feat });
         for (let i = 0; i < c.steps && T.running; i++) {
           const batch = (rng() < c.human ? human : sp).nextBatch(bs);
           T.eng.trainStep(batch, lr, 1); T.step++; T.samples += bs; nTrain++;
-          if (T.step % SYNC === 0) { const m = await T.eng.sync(); if (restarting) return; onMetrics(m); touch(); refreshStats(); }
+          if (T.step % SYNC === 0) { const m = await T.eng.sync(); if (restarting) return; onMetrics(m); if (m) { clipN += m.clipN || 0; ppoN += m.ppoN || 0; } touch(); refreshStats(); }
           await yieldNow();
         }
-        if (nTrain) { const m = await T.eng.finish(); if (restarting) return; onMetrics(m); refreshStats(); }      // 每轮结束拿一次读数（日志里的损失）
+        if (nTrain) { const m = await T.eng.finish(); if (restarting) return; onMetrics(m); if (m) { clipN += m.clipN || 0; ppoN += m.ppoN || 0; } refreshStats(); }      // 每轮结束拿一次读数（日志里的损失）
+        if (ppo && ppoN) advMsg += '，被裁剪 ' + (100 * clipN / ppoN).toFixed(1) + '%（长期超过 20–30% 说明学习率偏大）';
       }
       RL.round = round;
-      log('自我对弈第 ' + round + ' 轮：分出胜负 ' + recs.length + ' 局，超时 ' + (r.n - recs.length) + ' 局（超时的不学），平均 ' + r.ticks + ' tick，下棋 ' + ((t1 - t0) / 1000).toFixed(0) + ' 秒｜训练 ' + nTrain + ' 步，' + ((performance.now() - t1) / 1000).toFixed(0) + ' 秒｜缓冲 ' + RL.buf.length + ' 局｜损失 ' + fmt(T.ema) + botMsg);
+      log('自我对弈第 ' + round + ' 轮：分出胜负 ' + recs.length + ' 局，超时 ' + (r.n - recs.length) + ' 局（超时的不学），平均 ' + r.ticks + ' tick，下棋 ' + ((t1 - t0) / 1000).toFixed(0) + ' 秒｜训练 ' + nTrain + ' 步，' + ((performance.now() - t1) / 1000).toFixed(0) + ' 秒｜缓冲 ' + RL.buf.length + ' 局｜损失 ' + fmt(T.ema) + botMsg + advMsg);
       if (!recs.length && r.n) log('⚠ 这一轮一局都没分出胜负：可以加大“最长 tick”');
       if (T.running && round % c.evalEvery === 0) { await rlEval(c, evalMaps, prog); if (valSet && T.running) await validate(valSet); }
       await checkpoint(true); await rlSave(); rlShow(); drawChart(); touch();

@@ -245,7 +245,7 @@ class Replay {
     const b0 = this.mi; while (this.mi < R.nmoves && mv[this.mi * 5 + 4] <= g.turn) this.mi++;
     const b1 = this.mi;
     if (onMove) for (let k = b0; k < b1; k++) { const p = mv[5*k], s = mv[5*k+1];
-      if (g.owner[s] !== p || g.army[s] <= 1) continue; onMove(p, s, mv[5*k+2], mv[5*k+3], mv[5*k+4], this.mem[p], this.hist); }
+      if (g.owner[s] !== p || g.army[s] <= 1) continue; onMove(p, s, mv[5*k+2], mv[5*k+3], mv[5*k+4], this.mem[p], this.hist, k); }     // k：这一步在记录里的序号（自我对弈记录按它查旧策略概率和优势）
     for (let k = b0; k < b1; k++) {
       const dest = mv[5*k+2], old = g.owner[dest], alive = g.alive;
       const ok = g.move(mv[5*k], mv[5*k+1], dest, mv[5*k+3]);
