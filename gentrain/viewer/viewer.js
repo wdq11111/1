@@ -199,7 +199,7 @@ async function onPK() {
 
 // ---------- 自我对弈强化学习（PPO，和训练页同一套算法）----------
 // 训练的是“模型 A”。起点可以是导入的模型 A、训练页的本机存档、或者这里上次自我对弈的存档（每轮自动存）。
-const RLV = { running: false, stop: false, ref: null, refStep: 0, refName: '', round: 0, step: 0, evalHist: [], refEng: null, wake: null };
+const RLV = { running: false, stop: false, ref: null, refStep: 0, refName: '', round: 0, step: 0, evalHist: [], roundHist: [], refEng: null, wake: null };
 const BOT = GBOT.create(), RL_IDS = ['rlFrom', 'rlGames', 'rlSteps', 'rlLr', 'rlBs', 'rlHuman', 'rlTemp', 'rlTick', 'rlEvalEvery', 'rlEvalGames', 'rlOpp', 'rlBotMoves', 'rlAlgo', 'rlLambda', 'rlDefend'];
 const RL_EVAL_TEMP = 0.5, RL_EVAL_SEED = 4242;
 function rlCfg() {
@@ -214,27 +214,65 @@ function rlStatus(extra) {
   $('rlOut').textContent = (RLV.ref ? '起点：' + RLV.refName + ' 第 ' + RLV.refStep + ' 步 · 已进行 ' + RLV.round + ' 轮（第 ' + RLV.step + ' 步）' +
     (e ? ' · 最近一次评估（第 ' + e.round + ' 轮）：对起点胜率 ' + rlRate(e) + '（' + e.win + '/' + e.lose + '）' + (e.bot ? '，对规则 bot 胜率 ' + rlRate(e.bot) + '（' + e.bot.win + '/' + e.bot.lose + '）' : '') : ' · 还没评估过') : '还没开始。') + (extra ? '　' + extra : '');
 }
+// 结论：最近两次评估合起来对起点模型的胜率，95% 区间整体高于 50% = 变强了，整体低于 = 变差了，否则看不出来
+function wilson(w, n) { if (!n) return [0, 1]; const z = 1.96, p = w / n, d = 1 + z * z / n, c = p + z * z / (2 * n), r = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)); return [(c - r) / d, (c + r) / d]; }
+function rlVerdict() {
+  const E = RLV.evalHist, H = RLV.roundHist, el = $('rlVerdict');
+  if (!E.length) { el.textContent = RLV.round ? '在练了（第 ' + RLV.round + ' 轮）。每 ' + (parseInt($('rlEvalEvery').value) || 5) + ' 轮评估一次，到时这里会给出结论。' : '还没开始练。点“一键开练”，参数都用默认的就行。'; return; }
+  const last = E.slice(-2); let w = 0, l = 0; for (const e of last) { w += e.win; l += e.lose; }
+  const [lo, hi] = wilson(w, w + l), pct = w + l ? Math.round(100 * w / (w + l)) : 50;
+  let head = lo > 0.5 ? '✅ 变强了' : hi < 0.5 ? '⚠️ 变差了' : '➖ 还看不出明显变化';
+  let why = '：最近' + (last.length > 1 ? '两次' : '一次') + '评估对起点模型 ' + w + ' 胜 ' + l + ' 负（胜率 ' + pct + '%）';
+  if (hi < 0.5) why += '。建议停下，把高级设置里的学习率调小一半，再“从训练页的本机存档”重新开始';
+  else if (!(lo > 0.5)) why += (w + l < 40 ? '，局数还少，继续练' : '，继续练；练了 30 轮以上还这样，可以把学习率调大一点');
+  const b0 = E[0].bot, b1 = E[E.length - 1].bot;
+  if (b0 && b1) why += '。对规则 bot：' + (E.length > 1 ? rlRate(b0) + ' → ' : '') + rlRate(b1);
+  if (H.length >= 6) { const avg = (a) => a.reduce((s, x) => s + x.danger, 0) / a.length, d0 = avg(H.slice(0, 3)), d1 = avg(H.slice(-3)); why += '。王城受威胁的步：' + (100 * d0).toFixed(1) + '% → ' + (100 * d1).toFixed(1) + '%' + (d1 < d0 * 0.85 ? '（守家有进步）' : d1 > d0 * 1.15 ? '（守家变差了）' : ''); }
+  el.textContent = head + why + '。';
+}
+function rlChart() {
+  const cv = $('rlChart'), dpr = Math.min(2, window.devicePixelRatio || 1), W = Math.max(300, Math.round(cv.clientWidth * dpr)), Hh = Math.round(220 * dpr);
+  if (cv.width !== W || cv.height !== Hh) { cv.width = W; cv.height = Hh; }
+  const g = cv.getContext('2d'), u = dpr, padL = 40 * u, padR = 12 * u, padT = 12 * u, padB = 24 * u, E = RLV.evalHist, H = RLV.roundHist;
+  const css = getComputedStyle(document.documentElement), ink = css.getPropertyValue('--mut').trim() || '#98a2b3', line = css.getPropertyValue('--line').trim() || '#2a2f3a';
+  g.clearRect(0, 0, W, Hh); const maxR = Math.max(10, RLV.round, ...E.map(e => e.round)), x = (r) => padL + (W - padL - padR) * (r - 1) / Math.max(1, maxR - 1), y = (p) => padT + (Hh - padT - padB) * (1 - p);
+  g.font = (11 * u) + 'px -apple-system, sans-serif'; g.fillStyle = ink; g.strokeStyle = line; g.lineWidth = 1 * u; g.textAlign = 'right'; g.textBaseline = 'middle';
+  for (const p of [0, 0.25, 0.5, 0.75, 1]) { g.beginPath(); g.moveTo(padL, y(p)); g.lineTo(W - padR, y(p)); g.stroke(); g.fillText(Math.round(p * 100) + '%', padL - 6 * u, y(p)); }
+  g.setLineDash([6 * u, 4 * u]); g.strokeStyle = ink; g.beginPath(); g.moveTo(padL, y(0.5)); g.lineTo(W - padR, y(0.5)); g.stroke(); g.setLineDash([]);
+  g.textAlign = 'center'; g.textBaseline = 'top'; const step = Math.max(1, Math.ceil(maxR / 10)); for (let r = 1; r <= maxR; r += step) g.fillText(String(r), x(r), Hh - padB + 6 * u);
+  const path = (pts, col, dash, wdt) => { if (pts.length < 1) return; g.strokeStyle = col; g.lineWidth = (wdt || 2) * u; g.setLineDash(dash ? [5 * u, 4 * u] : []); g.beginPath(); pts.forEach(([r, p], i) => i ? g.lineTo(x(r), y(p)) : g.moveTo(x(r), y(p))); g.stroke(); g.setLineDash([]); };
+  const dots = (pts, col) => { g.fillStyle = col; for (const [r, p] of pts) { g.beginPath(); g.arc(x(r), y(p), 4 * u, 0, 7); g.fill(); } };
+  const ma = (arr, k) => arr.map((_, i) => { const s = arr.slice(Math.max(0, i - k + 1), i + 1).filter(a => a[1] === a[1]); return [arr[i][0], s.length ? s.reduce((t, a) => t + a[1], 0) / s.length : NaN]; }).filter(a => a[1] === a[1]);
+  path(ma(H.map(h => [h.round, h.botW + h.botL ? h.botW / (h.botW + h.botL) : NaN]), 3), 'rgba(245,165,74,.45)', false, 2);
+  path(H.map(h => [h.round, Math.min(1, h.danger)]), '#ff6b5f', true, 1.6);
+  const pe = E.filter(e => e.win + e.lose).map(e => [e.round, e.win / (e.win + e.lose)]), pb = E.filter(e => e.bot && e.bot.win + e.bot.lose).map(e => [e.round, e.bot.win / (e.bot.win + e.bot.lose)]);
+  path(pe, '#6b9bff', false, 2); dots(pe, '#6b9bff'); path(pb, '#f5a54a', false, 2); dots(pb, '#f5a54a');
+  if (!E.length && !H.length) { g.fillStyle = ink; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('开练后这里画出每一轮的变化', W / 2, Hh / 2); }
+}
+async function rlFromInfo() {
+  let st = null, ck = null; try { st = await idbGet('viewer_rl'); } catch (e) {} try { ck = await idbGet('ckpt'); } catch (e) {}
+  const v = $('rlFrom').value, auto = st && st.json ? 'resume' : ck && ck.json ? 'ckpt' : 'A', eff = v === 'auto' ? auto : v;
+  $('rlFromInfo').textContent = '点了会' + (eff === 'resume' ? '接着这里上次的自我对弈（已练 ' + (st ? st.round : 0) + ' 轮）' : eff === 'ckpt' ? (ck ? '从训练页的本机存档（第 ' + ck.step + ' 步）开始' : '从训练页的本机存档开始（没有找到存档）') : (V.models[0] ? '用导入的模型 A 开始' : '用模型 A 开始（还没导入，也没有存档：先在训练页练，或者导入权重）')) + '。';
+  return eff;
+}
 function rlRefresh() {
   const busy = V.exporting || !!V.pk;
-  $('btnRL').disabled = RLV.running || busy || !V.dev || ($('rlFrom').value === 'A' && !V.models[0]);
+  $('btnRL').disabled = RLV.running || busy || !V.dev;
   $('btnRLStop').disabled = !RLV.running; $('btnRLExport').disabled = RLV.running || busy || !V.models[0];
   for (const id of RL_IDS) $(id).disabled = RLV.running;
 }
 async function rlInit() {
-  let hadUi = false; try { const u = JSON.parse(localStorage.getItem('viewer_rl_ui') || 'null'); if (u) { hadUi = true; for (const id of RL_IDS) if (u[id] != null && $(id)) $(id).value = u[id]; } } catch (e) {}
-  for (const id of RL_IDS) $(id).addEventListener('change', () => { const o = {}; for (const k of RL_IDS) o[k] = $(k).value; try { localStorage.setItem('viewer_rl_ui', JSON.stringify(o)); } catch (e) {} rlRefresh(); });
+  try { const u = JSON.parse(localStorage.getItem('viewer_rl_ui') || 'null'); if (u) for (const id of RL_IDS) if (id !== 'rlFrom' && u[id] != null && $(id)) $(id).value = u[id]; } catch (e) {}      // “从哪里开始”每次都默认自动，免得误点从头开始
+  for (const id of RL_IDS) $(id).addEventListener('change', () => { const o = {}; for (const k of RL_IDS) o[k] = $(k).value; try { localStorage.setItem('viewer_rl_ui', JSON.stringify(o)); } catch (e) {} rlRefresh(); rlFromInfo(); });
   $('btnRL').onclick = onRL; $('btnRLStop').onclick = () => { RLV.stop = true; log('正在停止自我对弈：等这一步做完再存档…'); }; $('btnRLExport').onclick = onRLExport;
-  let st = null, ck = null; try { st = await idbGet('viewer_rl'); } catch (e) {} try { ck = await idbGet('ckpt'); } catch (e) {}
-  const opt = (v, ok, t) => { const o = $('rlFrom').querySelector('option[value="' + v + '"]'); if (o) { o.disabled = !ok; if (t) o.textContent = t; } };
-  opt('resume', !!(st && st.json), st && st.json ? '接着这里上次的自我对弈（第 ' + st.round + ' 轮）' : '接着这里上次的自我对弈（没有）');
-  opt('ckpt', !!(ck && ck.json), ck && ck.json ? '训练页的本机存档（第 ' + ck.step + ' 步）' : '训练页的本机存档（没有）');
-  if (!hadUi || ($('rlFrom').selectedOptions[0] && $('rlFrom').selectedOptions[0].disabled)) $('rlFrom').value = st && st.json ? 'resume' : ck && ck.json ? 'ckpt' : 'A';      // 默认：有上次的就接着练，否则用训练页的存档
-  if (st && st.json) { RLV.round = st.round || 0; RLV.step = st.step || 0; RLV.refStep = st.refStep || 0; RLV.refName = st.refName || ''; RLV.evalHist = st.evalHist || []; RLV.ref = st.ref || null; }
-  rlStatus(); rlRefresh();
+  let st = null; try { st = await idbGet('viewer_rl'); } catch (e) {}
+  if (st && st.json) { RLV.round = st.round || 0; RLV.step = st.step || 0; RLV.refStep = st.refStep || 0; RLV.refName = st.refName || ''; RLV.evalHist = st.evalHist || []; RLV.roundHist = st.roundHist || []; RLV.ref = st.ref || null; }
+  new ResizeObserver(() => rlChart()).observe($('rlChart'));
+  rlStatus(); rlRefresh(); rlVerdict(); rlChart(); rlFromInfo();
 }
 function flatWeights(eng, snapW) { const w = new Float32Array(eng.n); snapW.forEach((t, i) => w.set(t.data, eng.lay.tensors[i].off)); return w; }
 async function rlPrepare(c) {        // 按“起点”准备好训练用的引擎（容量 ≥ 批大小），放进模型 A
-  const from = $('rlFrom').value; let cfg, weights, adam = null, ema = null, step = 0, label;
+  const from = await rlFromInfo(); let cfg, weights, adam = null, ema = null, step = 0, label;
   if (from === 'A') { const m = V.models[0]; if (!m) throw Error('先导入模型 A'); const snap = await m.eng.snapshot(); cfg = m.cfg; weights = snap.w.map(t => t.data); ema = snap.ema; step = m.step || 0; label = m.short; }
   else if (from === 'ckpt') { const ck = await idbGet('ckpt'); if (!ck) throw Error('训练页没有本机存档'); const pw = GD.parseWeights(ck.json); cfg = pw.cfg; weights = pw.weights; adam = ck.adam; ema = ck.ema; step = ck.step || 0; label = '训练页存档 · ' + cfg.name; }
   else { const st = await idbGet('viewer_rl'); if (!st) throw Error('没有上次的自我对弈存档'); const pw = GD.parseWeights(st.json); cfg = pw.cfg; weights = pw.weights; adam = st.adam; ema = st.ema; step = st.step || 0; label = '自我对弈存档 · ' + cfg.name; }
@@ -243,15 +281,15 @@ async function rlPrepare(c) {        // 按“起点”准备好训练用的引�
   if (ema) { try { eng.setEma(ema); } catch (e) {} }
   if (V.models[0]) V.models[0].eng.destroy();
   V.models[0] = { eng, cfg: GD.cleanCfg(cfg), short: cfg.name + ' · 自我对弈中', file: label, step }; $('infoA').innerHTML = '<span class="ok">' + esc(label) + '</span>（拿来做自我对弈，第 ' + step + ' 步）';
-  if (from !== 'resume') { const snap = await eng.snapshot(); RLV.ref = flatWeights(eng, snap.w); RLV.refStep = step; RLV.refName = label; RLV.round = 0; RLV.evalHist = []; }
-  else { const st = await idbGet('viewer_rl'); RLV.ref = st.ref; RLV.refStep = st.refStep; RLV.refName = st.refName; RLV.round = st.round || 0; RLV.evalHist = st.evalHist || []; }
+  if (from !== 'resume') { const snap = await eng.snapshot(); RLV.ref = flatWeights(eng, snap.w); RLV.refStep = step; RLV.refName = label; RLV.round = 0; RLV.evalHist = []; RLV.roundHist = []; }
+  else { const st = await idbGet('viewer_rl'); RLV.ref = st.ref; RLV.refStep = st.refStep; RLV.refName = st.refName; RLV.round = st.round || 0; RLV.evalHist = st.evalHist || []; RLV.roundHist = st.roundHist || []; }
   RLV.step = step; if (RLV.refEng) { RLV.refEng.destroy(); RLV.refEng = null; }
   return eng;
 }
 async function rlSave(eng) {
   try { const snap = await eng.snapshot(), cfg = V.models[0].cfg;
     await idbPut('viewer_rl', { json: GD.snapToJson({ w: snap.w }, cfg, { step: RLV.step, rl: { round: RLV.round, refStep: RLV.refStep } }), adam: snap.adam, ema: snap.ema, step: RLV.step,
-      ref: RLV.ref, refStep: RLV.refStep, refName: RLV.refName, round: RLV.round, evalHist: RLV.evalHist.slice(-500), at: Date.now() });
+      ref: RLV.ref, refStep: RLV.refStep, refName: RLV.refName, round: RLV.round, evalHist: RLV.evalHist.slice(-500), roundHist: RLV.roundHist.slice(-2000), at: Date.now() });
   } catch (e) { log('自我对弈存档失败：' + (e.message || e)); }
 }
 async function rlEval(eng, c, maps, prog) {
@@ -276,14 +314,14 @@ async function onRL() {
   try {
     while (!RLV.stop) {
       const round = RLV.round + 1, t0 = performance.now(), maps = realMaps ? V.maps : Array.from({ length: c.games }, (_, i) => randomMap(GEngine.mulberry32((Date.now() & 0xfffff) + i * 7919)));
-      const nBot = c.opp === 'bot' ? c.games : c.opp === 'mix' ? Math.round(c.games / 2) : 0, nSelf = c.games - nBot, seed = ((Date.now() & 0xfffff) * 31 + round) | 0, recs = []; let n = 0, ticks = 0, botMsg = '';
+      const nBot = c.opp === 'bot' ? c.games : c.opp === 'mix' ? Math.round(c.games / 2) : 0, nSelf = c.games - nBot, seed = ((Date.now() & 0xfffff) * 31 + round) | 0, recs = []; let n = 0, ticks = 0, botMsg = '', botW = 0, botL = 0, danger = NaN;
       if (nSelf) { const rs = await GD.playGames(eng, eng, maps, nSelf, { temp: c.temp, maxTick: c.maxTick, seed, record: true, onProgress: prog, stop: () => RLV.stop }); for (const G of rs.games) if (G.rec) recs.push(G.rec); n += rs.n; ticks += rs.ticks * rs.n; }
       if (nBot && !RLV.stop) { const rb = await GD.playGames(eng, BOT, maps, nBot, { temp: c.temp, maxTick: c.maxTick, seed: seed + 1, record: true, onProgress: prog, stop: () => RLV.stop });
-        for (const G of rb.games) if (G.rec) { if (!c.learnBot) G.rec.onlyP = G.aSide; recs.push(G.rec); } n += rb.n; ticks += rb.ticks * rb.n; botMsg = '｜对 bot：胜 ' + rb.winA + ' 负 ' + rb.loseA + ' 超时 ' + (rb.timeoutAhead + rb.timeoutBehind); }
+        for (const G of rb.games) if (G.rec) { if (!c.learnBot) G.rec.onlyP = G.aSide; recs.push(G.rec); } n += rb.n; ticks += rb.ticks * rb.n; botMsg = '｜对 bot：胜 ' + rb.winA + ' 负 ' + rb.loseA + ' 超时 ' + (rb.timeoutAhead + rb.timeoutBehind); botW = rb.winA; botL = rb.loseA; }
       if (RLV.stop) break;
       const t1 = performance.now(); let nTrain = 0, clipN = 0, ppoN = 0, advMsg = '', lossSum = 0, lossN = 0;
       const ppo = c.algo === 'ppo';
-      if (ppo && recs.length) { const st = GD.computeAdvantages(recs, c.lambda, c.defend); advMsg = '｜PPO：' + st.n + ' 步有优势值，其中 ' + (100 * st.danger).toFixed(1) + '% 的步王城受威胁' + (c.defend > 0 ? '（守家权重 ' + c.defend + '）' : ''); }
+      if (ppo && recs.length) { const st = GD.computeAdvantages(recs, c.lambda, c.defend); danger = st.danger; advMsg = '｜PPO：' + st.n + ' 步有优势值，其中 ' + (100 * st.danger).toFixed(1) + '% 的步王城受威胁' + (c.defend > 0 ? '（守家权重 ' + c.defend + '）' : ''); }
       if (recs.length && c.steps > 0) {
         const sp = new GD.Sampler(recs, ppo ? { pSample: 0.5, poolSize: 64, maxTake: 48, seed: (round * 7919) & 0xffff, feat, ppo: true, learnBotWin: c.learnBot } : { pSample: 0.3, poolSize: 64, maxTake: 48, loserW: 0, seed: (round * 7919) & 0xffff, feat });
         const take = (m) => { if (!m || !(m.steps > 0)) return; clipN += m.clipN || 0; ppoN += m.ppoN || 0; lossSum += m.pol * m.steps; lossN += m.steps; };
@@ -296,10 +334,10 @@ async function onRL() {
         if (nTrain) take(await eng.finish());
         if (ppo && ppoN) advMsg += '，被裁剪 ' + (100 * clipN / ppoN).toFixed(1) + '%（长期超过 20–30% 说明学习率偏大）';
       } else if (!recs.length) advMsg = '｜⚠ 一局都没分出胜负，这轮没训练（可以加大“最长 tick”）';
-      RLV.round = round;
+      RLV.round = round; RLV.roundHist.push({ round, botW, botL, danger: danger === danger ? danger : 0, clip: ppoN ? clipN / ppoN : 0 });
       log('第 ' + round + ' 轮：分出胜负 ' + recs.length + ' / ' + n + ' 局，平均 ' + Math.round(ticks / Math.max(1, n)) + ' tick，下棋 ' + ((t1 - t0) / 1000).toFixed(0) + ' 秒｜训练 ' + nTrain + ' 步 ' + ((performance.now() - t1) / 1000).toFixed(0) + ' 秒' + botMsg + advMsg);
       if (!RLV.stop && round % c.evalEvery === 0) await rlEval(eng, c, realMaps ? V.maps : maps, prog);
-      await rlSave(eng); rlStatus();
+      await rlSave(eng); rlStatus(); rlVerdict(); rlChart();
     }
   } catch (e) { log('✖ 自我对弈出错：' + (e.message || e)); console.error(e); }
   try { await eng.finish(); await rlSave(eng); } catch (e) {}
@@ -307,7 +345,7 @@ async function onRL() {
   try { if (RLV.wake) { RLV.wake.release(); RLV.wake = null; } } catch (e) {}
   V.models[0].short = V.models[0].cfg.name + ' · 自我对弈 ' + RLV.round + ' 轮'; V.models[0].step = RLV.step;
   $('infoA').innerHTML = '<span class="ok">' + esc(V.models[0].short) + '</span>（训练后的模型，可以直接开局看它下）';
-  RLV.running = false; rlStatus(); log('自我对弈已停止（第 ' + RLV.round + ' 轮），已存档。现在模型 A 就是训练后的模型。'); refresh();
+  RLV.running = false; rlStatus(); rlVerdict(); rlChart(); log('自我对弈已停止（第 ' + RLV.round + ' 轮），已存档。现在模型 A 就是训练后的模型。'); refresh();
 }
 async function onRLExport() {
   const m = V.models[0]; if (!m) return;
