@@ -84,6 +84,7 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
  <div class="row"><label>算法 <select id="rlAlgo"><option value="ppo" selected>PPO（推荐）</option><option value="win">只学赢家的走法（v23 的做法）</option></select></label><label>GAE λ <input id="rlLambda" type="number" value="0.95" step="0.01" min="0" max="1"></label></div>
  <div class="row"><button id="btnRL" disabled>开始 / 继续自我对弈</button><button id="btnRLStop" class="stop" disabled>停止</button><button id="btnRLRef" class="sec" disabled>把当前模型设为新起点</button></div>
  <div id="rlOut" class="mut">检测中…</div>
+ <div class="mut">自我对弈也可以在 <a href="viewer/" style="color:var(--acc)">对局观看页</a> 里做（推荐：能直接用这里的本机存档开练，练完马上看它下、录视频）。</div>
  <div class="mut">先载入数据（用里面的真实地图，训练时还要混人类数据），再有一个训练好的模型（本机存档或导入的权重）。每一轮：当前模型自己和自己下若干局，分出胜负的对局只学赢家的走法（输家的局面只用来训练价值头），再按比例混入人类数据，免得越练越偏。每几轮和“起点模型”（开始自我对弈时的权重）对打一次：胜率超过 50% 才说明变强了。批大小用上面训练区的设置；中途出错会自动存档、刷新、接着练。</div>
 </div>
 

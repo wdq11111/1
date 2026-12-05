@@ -27,7 +27,7 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 </head>
 <body><div class="wrap">
 <h1>对局观看 · 录像</h1>
-<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v2</span> · <a href="../">← 回训练页</a></div>
+<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v3</span> · <a href="../">← 回训练页</a></div>
 
 <div class="card"><h2><span class="n">1</span>模型和地图</h2>
  <div class="row"><label class="file">导入模型 A（.json）<input id="fileA" type="file" accept=".json,application/json"></label><span id="infoA" class="mut">还没导入</span></div>
@@ -56,7 +56,19 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
  <div class="mut">×1 = 真实比赛速度（每秒 2 个 tick，也就是 1 回合）。键盘：空格 播放/暂停，← → 单步。</div>
 </div>
 
-<div class="card"><h2><span class="n">3</span>导出 MP4</h2>
+<div class="card"><h2><span class="n">3</span>自我对弈强化学习（训练模型 A）</h2>
+ <div class="row"><label>从哪里开始 <select id="rlFrom"><option value="A">导入的模型 A</option><option value="ckpt">训练页的本机存档</option><option value="resume">接着这里上次的自我对弈</option></select></label>
+  <label>算法 <select id="rlAlgo"><option value="ppo" selected>PPO（推荐）</option><option value="win">只学赢家的走法</option></select></label>
+  <label>对手 <select id="rlOpp"><option value="self">自己</option><option value="bot">规则 bot</option><option value="mix" selected>一半自己、一半规则 bot</option></select></label>
+  <label>对 bot 的局 <select id="rlBotMoves"><option value="0" selected>只学模型自己的走法</option><option value="1">也学 bot 赢的走法（当模仿）</option></select></label></div>
+ <div class="row"><label>每轮对局 <input id="rlGames" type="number" value="32" min="2" step="2"></label><label>每轮训练步数 <input id="rlSteps" type="number" value="100" min="0" step="50"></label><label>批大小 <input id="rlBs" type="number" value="64" min="16" max="256" step="16"></label><label>学习率（批 64 时） <input id="rlLr" type="number" value="0.0001" step="0.00005" min="0.000001"></label><label>人类数据比例 <input id="rlHuman" type="number" value="0.5" step="0.1" min="0" max="1"></label></div>
+ <div class="row"><label>自我对弈温度 <input id="rlTemp" type="number" value="1" step="0.1" min="0"></label><label>最长 tick <input id="rlTick" type="number" value="1000" min="100" step="100"></label><label>GAE λ <input id="rlLambda" type="number" value="0.95" step="0.01" min="0" max="1"></label><label>每几轮评估 <input id="rlEvalEvery" type="number" value="5" min="1"></label><label>评估局数 <input id="rlEvalGames" type="number" value="32" min="2" step="2"></label></div>
+ <div class="row"><button id="btnRL" disabled>开始自我对弈</button><button id="btnRLStop" class="stop" disabled>停止</button><button id="btnRLExport" class="sec" disabled>导出模型 A 的权重(.json)</button></div>
+ <div id="rlOut" class="mut">检测中…</div>
+ <div class="mut">每一轮：模型 A 自己下（或和规则 bot 下）若干局 → PPO：每一步和自己的价值估计比，比预期好的加强、差的减弱，每次更新幅度有上限 → 每几轮和起点模型、规则 bot 各打一组看胜率（对起点超过 50% 才说明变强了）。人类数据和地图来自上面的“地图来源”（训练页缓存的数据最好）。每轮自动存档，停止后模型 A 就是训练后的模型，可以直接开局看、录视频，或者导出。训练时请让 Safari 保持在前台。</div>
+</div>
+
+<div class="card"><h2><span class="n">4</span>导出 MP4</h2>
  <div class="row"><label>画质 <select id="res"><option value="3840x2160@60" selected>4K · 60 帧</option><option value="2560x1440@60">2K · 60 帧</option><option value="1920x1080@60">1080p · 60 帧</option><option value="1920x1080@30">1080p · 30 帧</option></select></label>
   <label>范围 <select id="range"><option value="all">整局</option><option value="from">从当前位置到结尾</option></select></label>
   <button id="btnExport" disabled>导出 MP4</button><button id="btnCancel" class="stop" disabled>取消</button></div>
@@ -71,5 +83,5 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 <script src="../engine.js?v=25"></script>
 <script src="../bot.js?v=25"></script>
 <script src="../data.js?v=25"></script>
-<script src="viewer.js?v=2"></script>
+<script src="viewer.js?v=3"></script>
 </body></html>
