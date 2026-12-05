@@ -33,10 +33,17 @@ class Sampler {
     for (const R of recs) { const hb = crop ? bucketOf(R.h) : P, wb = crop ? bucketOf(R.w) : P, k = hb + 'x' + wb; (G[k] = G[k] || { crop: [hb, wb], recs: [], pool: [] }).recs.push(R); }
     this.groups = Object.values(G); this.cum = []; let c = 0; for (const g of this.groups) { c += g.recs.length; this.cum.push(c); } }
   _pickGroup() { const u = this.rng() * this.cum[this.cum.length - 1]; for (let i = 0; i < this.cum.length; i++) if (u < this.cum[i]) return this.groups[i]; return this.groups[this.groups.length - 1]; }
-  _newCursor(grp) {
+  // first：池子刚建（训练开始或刷新续跑后）时的第一批游标。若设了 maxTake，就让它们像“已经取过一部分样本”一样
+  // 随机多走一段，这样从第一批起各对局所处阶段的分布就和稳定状态一样，不会一续跑就偏开局（损失骤降）
+  _newCursor(grp, first) {
     const R = grp.recs[(this.rng() * grp.recs.length) | 0], rp = new GIO.Replay(R, this.feat); this.epochGames++;
-    const skip = (this.rng() * (R.nmoves / 2.5)) | 0; for (let i = 0; i < skip && rp.step(null); i++) {}    // 随机起点，打散阶段
-    rp.taken = 0; return rp;
+    let skip = (this.rng() * (R.nmoves / 2.5)) | 0; rp.taken = 0;     // 随机起点，打散阶段
+    if (first && this.maxTake) {
+      const perTick = Math.max(0.05, this.p * R.nmoves / Math.max(1, rp.last)), age = this.rng() * this.maxTake;
+      skip += Math.round(age / perTick); rp.taken = Math.floor(age);
+    }
+    for (let i = 0; i < skip && rp.step(null); i++) {}
+    return rp;
   }
   // out：复用的批缓冲（默认每个采样器一个；writeBuffer 会立即拷贝，所以可以马上复用）
   nextBatch(B, out) {
@@ -48,7 +55,8 @@ class Sampler {
     x.fill(0, 0, B * hw * NC); sm.fill(0, 0, B * SMW);
     let k = 0, wsum = 0; const self = this;
     while (k < B) {
-      const ci = (this.rng() * ps) | 0; if (!pool[ci] || pool[ci].done || (this.maxTake && pool[ci].taken >= this.maxTake)) pool[ci] = this._newCursor(grp);
+      const ci = (this.rng() * ps) | 0;
+      if (!pool[ci] || pool[ci].done || (this.maxTake && pool[ci].taken >= this.maxTake)) pool[ci] = this._newCursor(grp, !pool[ci]);
       const rp = pool[ci]; let got = false, guard = 0;
       while (!got && !rp.done && guard++ < 400) {
         rp.step((p, s, e, f, t, mem, hist) => {

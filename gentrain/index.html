@@ -25,7 +25,7 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 </head>
 <body><div class="wrap">
 <h1>将军训练台</h1>
-<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v18</span></div>
+<div class="sub">在 iPad 上用 GPU 训练 generals.io 的模仿学习模型 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v19</span></div>
 
 <div class="card"><h2><span class="n">1</span>载入对局数据</h2>
  <div class="row"><label class="file">选择数据文件（.jsonl.gz）<input id="dataFile" type="file" accept=".gz,.jsonl,.json,application/gzip"></label>
@@ -62,11 +62,11 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 <div class="card"><h2><span class="n">3</span>训练进度</h2>
  <div class="grid">
   <div class="stat"><b id="sStep">0</b><span>步数</span></div><div class="stat"><b id="sSps">–</b><span>样本/秒</span></div>
-  <div class="stat"><b id="sLoss">–</b><span>训练策略损失</span></div><div class="stat"><b id="sTop1">–</b><span>验证 top-1</span></div>
+  <div class="stat"><b id="sLoss">–</b><span>训练策略损失</span></div><div class="stat"><b id="sTop1">–</b><span>验证 top-1（两份权重取高）</span></div>
   <div class="stat"><b id="sTop5">–</b><span>验证 top-5</span></div><div class="stat"><b id="sVal">–</b><span>价值判断准确率</span></div>
   <div class="stat"><b id="sEpoch">0.00</b><span>遍历数据轮数</span></div><div class="stat"><b id="sMem">–</b><span>GPU 缓冲 MB</span></div></div>
  <div style="margin-top:10px"><canvas id="chart" width="860" height="380"></canvas></div>
- <div class="mut">蓝线：训练损失（平滑） · 绿点：验证 top-1 · 橙点：验证 top-5（都用平均权重） · 灰点：当前权重的 top-1（对照）。验证集 2048 个样本，和 v10 起是同一套题。</div>
+ <div class="mut">蓝线：训练损失（平滑） · 绿点：验证 top-1 · 橙点：验证 top-5（都用平均权重） · 灰点：当前权重的 top-1。导出和对局用 top-1 更高的那份。验证集 2048 个样本，和 v10 起是同一套题。</div>
 </div>
 
 <div class="card"><h2><span class="n">4</span>对局测试</h2>
@@ -83,8 +83,8 @@ table{border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea>
  <details><summary>环境信息</summary><div id="env" class="mut"></div></details></div>
 </div>
-<script src="sim.js?v=18"></script>
-<script src="engine.js?v=18"></script>
-<script src="data.js?v=18"></script>
-<script src="app.js?v=18"></script>
+<script src="sim.js?v=19"></script>
+<script src="engine.js?v=19"></script>
+<script src="data.js?v=19"></script>
+<script src="app.js?v=19"></script>
 </body></html>
