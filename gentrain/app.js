@@ -1,12 +1,12 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v20';
+const VERSION = 'v21';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
 const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 4096, MB = 1048576;     // 验证 4096 个局面：前 2048 个和 v10 起同一套
-const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW'];
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vBack'];
 const editedSettings = new Set();
 let restarting = false, wakeLock = null, wdTimer = null;
 
@@ -199,7 +199,9 @@ function onMetrics(m) {
   if (m.bad > 0) { T.bad = (T.bad || 0) + m.bad; log('⚠ 有 ' + m.bad + ' 步出现 NaN/Inf，GPU 跳过了这些步的更新'); if (T.bad > 16) throw Error('反复出现 NaN/Inf'); }
   // 损失曲线按约 150 步平滑（每批只来自一种地图尺寸，批与批之间损失本来就差得多，平滑太少看起来像大起大落）
   if (m.steps > 0) { T.nEma = (T.nEma || 0) + 1; const a = Math.max(1 - Math.exp(-m.steps / 150), 1 / T.nEma);
-    T.ema = T.ema == null ? m.pol : T.ema + a * (m.pol - T.ema); T.lastGn = m.gnorm; T.hist.push({ s: T.step, l: T.ema }); if (T.hist.length > 3000) T.hist.shift(); }
+    T.ema = T.ema == null ? m.pol : T.ema + a * (m.pol - T.ema); T.lastGn = m.gnorm; T.hist.push({ s: T.step, l: T.ema });
+    const up = (k, x) => { if (isFinite(x)) T[k] = T[k] == null ? x : T[k] + a * (x - T[k]); }; up('vlEma', m.val); up('actEma', m.act); up('absVEma', m.absV);     // 价值头：训练损失(MSE)、d1 活跃比例、平均 |v|
+    if (T.hist.length > 3000) T.hist.shift(); }
 }
 // 验证两次：平均权重（主要成绩，导出/对局也用它）和当前权重（对照）
 async function validate(valSet) {
@@ -207,8 +209,9 @@ async function validate(valSet) {
   const cancel = () => { touch(); return T.stopRequested || restarting; }, t0 = performance.now();     // 每批都告诉看门狗还在跑
   const both = await T.eng.evaluateBoth(valSet, cancel); if (!both) return;
   const ev = both.ema, raw = both.raw;
-  T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc, raw1: raw.top1 });
+  T.valHist.push({ s: T.step, top1: ev.top1, top5: ev.top5, vAcc: ev.vAcc, raw1: raw.top1, vMse: ev.vMse, bA: ev.base && ev.base.army, bT: ev.base && ev.base.land, rawV: raw.vAcc });
   log('第 ' + T.step + ' 步 验证 top1 ' + (ev.top1 * 100).toFixed(1) + '% top5 ' + (ev.top5 * 100).toFixed(1) + '% 价值 ' + (ev.vAcc * 100).toFixed(1) + '% 策略损失 ' + ev.pol.toFixed(3) + '（平均权重）｜当前权重 top1 ' + (raw.top1 * 100).toFixed(1) + '% 损失 ' + raw.pol.toFixed(3) + '（' + ev.n + ' 个局面，其中赢家走法 ' + ev.nPol + ' 个，' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒）');
+  if (ev.base) log('   价值头：准确率 ' + (ev.vAcc * 100).toFixed(1) + '%（当前权重 ' + (raw.vAcc * 100).toFixed(1) + '%）｜验证 MSE ' + ev.vMse.toFixed(3) + '（训练 ' + fmt(T.vlEma) + '，全猜 0 是 1.000）｜对照：只看谁兵多 ' + (ev.base.army * 100).toFixed(1) + '%，只看谁地多 ' + (ev.base.land * 100).toFixed(1) + '%｜d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，平均 |v| ' + fmt(T.absVEma, 2));
   refreshStats(); drawChart(); touch(); heartbeat('验证结束');
 }
 async function trainLoop() {
@@ -221,6 +224,7 @@ async function trainLoop() {
   try {
     heartbeat('初始化'); startWatchdog(); await startWake();
     await ensureCapacity(bs);
+    const vW = parseFloat($('vW').value), vB = parseFloat($('vBack').value); T.eng.setValueCfg(vW, vB);       // 重建过引擎也要重新设
     const feat = !!T.cfg.feat;
     // 同时推进 256 局；每局最多取 96 个样本就换一局（随机起点），对局阶段的分布从头到尾保持不变，和验证集接近
     const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
@@ -248,7 +252,7 @@ async function trainLoop() {
       }
       if (T.step % 400 === 0) {
         const now = performance.now(), n = T.step - wStep;
-        log('第 ' + T.step + ' 步 | 损失 ' + fmt(T.ema) + ' | 梯度范数 ' + fmt(T.lastGn, 2) + ' | 每步 ' + ((now - tWin) / n).toFixed(1) + ' ms，其中 CPU 采样 ' + (tSample / n).toFixed(1) + ' ms、录命令 ' + (tEnc / n).toFixed(1) + ' ms（其余是等 GPU、验证和存档）');
+        log('第 ' + T.step + ' 步 | 损失 ' + fmt(T.ema) + ' | 价值损失 ' + fmt(T.vlEma) + '（d1 活跃 ' + fmt((T.actEma || 0) * 100, 0) + '%，|v| ' + fmt(T.absVEma, 2) + '）| 梯度范数 ' + fmt(T.lastGn, 2) + ' | 每步 ' + ((now - tWin) / n).toFixed(1) + ' ms，其中 CPU 采样 ' + (tSample / n).toFixed(1) + ' ms、录命令 ' + (tEnc / n).toFixed(1) + ' ms（其余是等 GPU、验证和存档）');
         tWin = now; wStep = T.step; tSample = 0; tEnc = 0;
       }
       if (performance.now() - lastCk > CKPT_MS) { heartbeat('存档'); await checkpoint(true); lastCk = performance.now(); touch(); }
@@ -388,7 +392,7 @@ function refreshStats() {
   $('sStep').textContent = T.step; $('sEpoch').textContent = (D.trainMoves ? T.samples / D.trainMoves : 0).toFixed(2);
   $('sSps').textContent = T.spsEma ? Math.round(T.spsEma) : '–'; $('sLoss').textContent = fmt(T.ema);
   const v = T.valHist[T.valHist.length - 1];
-  $('sTop1').textContent = v ? (Math.max(v.top1, v.raw1 || 0) * 100).toFixed(1) + '%' : '–'; $('sTop5').textContent = v ? (v.top5 * 100).toFixed(1) + '%' : '–'; $('sVal').textContent = v ? (v.vAcc * 100).toFixed(1) + '%' : '–';
+  $('sTop1').textContent = v ? (Math.max(v.top1, v.raw1 || 0) * 100).toFixed(1) + '%' : '–'; $('sTop5').textContent = v ? (v.top5 * 100).toFixed(1) + '%' : '–'; $('sVal').textContent = v ? (v.vAcc * 100).toFixed(1) + '%' : '–'; $('sVal').nextElementSibling.textContent = '价值判断准确率' + (v && v.bA != null ? '（只看兵多 ' + (v.bA * 100).toFixed(1) + '%）' : '');
   $('sMem').textContent = T.eng ? (T.eng.bytes / MB).toFixed(0) : '–';
 }
 function drawChart() {

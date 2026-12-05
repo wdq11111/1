@@ -2,7 +2,7 @@
  * 规则移植自官方 generals.io-replay-utils；与 gio_sim.py 在样本级对照过。 */
 (function (root) {
 'use strict';
-const P = 26, NT = P * P, NC = 19, NCF = 42, NA = NT * 8;   // 地图补到 26x26；旧模型 19 个输入通道，规则特征模型 42 个；动作 = 格子*8 + 方向*2 + 是否半兵
+const P = 26, NT = P * P, NC = 19, NCF = 42, NA = NT * 8, NSV = 9;   // 地图补到 26x26；旧模型 19 个输入通道，规则特征模型 42 个；动作 = 格子*8 + 方向*2 + 是否半兵
 const EMPTY = -1, MOUNTAIN = -2;
 const DR = [-1, 1, 0, 0], DC = [0, 0, -1, 1];       // 方向 0上 1下 2左 3右
 
@@ -120,6 +120,22 @@ function buildObs(g, p, mem, out, alreadyZero = false, stride = P, nc = NC) {   
   const s0 = Math.log1p(myA) / 10, s1 = Math.log1p(opA) / 10, s2 = myT / 200, s3 = opT / 200, s4 = Math.min(g.turn / 1000, 3);
   for (let r = 0; r < g.H; r++) for (let c = 0; c < W; c++) { const b = (r * stride + c) * NC; out[b+14] = s0; out[b+15] = s1; out[b+16] = s2; out[b+17] = s3; out[b+18] = s4; }
   _sc[0] = myA; _sc[1] = myT; _sc[2] = opA; _sc[3] = opT; _sc[4] = g.turn; return _sc;
+}
+
+// ---------- 价值头的全局标量（v21）----------
+// 旧输入里的全局量（14–17 通道）是整图常数平面：log1p(兵)/10、地块/200。“谁兵多”只体现为两个 ~0.48 的数相差 ~1%
+// （本机 300 局：兵差平面标准差 0.015，均值 0.48），网络几乎学不到，价值准确率只有 51–53%（只看谁兵多是 58%）。
+// 这里直接给价值头 NSV 个量级约 1、以 0 为“势均力敌”的标量（由 engine.js 的价值头全连接层直接读，不经过卷积）：
+//   0 ln((我兵+1)/(敌兵+1))[±3]  1 (我兵−敌兵)/(我兵+敌兵+1)  2 ln((我地+1)/(敌地+1))[±3]  3 (我地−敌地)/(我地+敌地+1)
+//   4 tick/500（≤2）  5 [0]×min(tick/500,1)  6 [2]×min(tick/500,1)  7 己方城市数/8  8 ln(双方总兵+2)/8
+// sc = buildObs / buildObsF 的返回值 [我方总兵, 我方地块, 敌方总兵, 敌方地块, tick]；写到 out[o .. o+NSV)
+const _clip = (x, c) => x < -c ? -c : x > c ? c : x;
+function valueScalars(g, p, sc, out, o) {
+  const myA = sc[0], myT = sc[1], opA = sc[2], opT = sc[3], T = sc[4];
+  const lnA = _clip(Math.log((myA + 1) / (opA + 1)), 3), lnT = _clip(Math.log((myT + 1) / (opT + 1)), 3), tau = Math.min(T, 1000) / 500, tau1 = Math.min(tau, 1);
+  let myC = 0; for (const c of g.cities) if (g.owner[c] === p) myC++;
+  out[o] = lnA; out[o + 1] = (myA - opA) / (myA + opA + 1); out[o + 2] = lnT; out[o + 3] = (myT - opT) / (myT + opT + 1);
+  out[o + 4] = tau; out[o + 5] = lnA * tau1; out[o + 6] = lnT * tau1; out[o + 7] = myC / 8; out[o + 8] = Math.log(myA + opA + 2) / 8;
 }
 
 // ---------- 规则特征（v16）：在旧的 19 个通道后面再加 23 个 ----------
@@ -251,6 +267,6 @@ function playTick(g, acts, hists) {     // hists：可选，记录成功的走�
   g.tick();
 }
 
-const GIO = { P, NT, NC, NCF, NA, EMPTY, MOUNTAIN, prepare, Game, Replay, newMem, updateMem, updateMemF, newHist, pushHist, buildObs, buildObsF, buildMask, encodeAction, decodeAction, finalState, playTick, computeVis };
+const GIO = { P, NT, NC, NCF, NSV, NA, EMPTY, MOUNTAIN, prepare, Game, Replay, newMem, updateMem, updateMemF, newHist, pushHist, buildObs, buildObsF, valueScalars, buildMask, encodeAction, decodeAction, finalState, playTick, computeVis };
 if (typeof module !== 'undefined' && module.exports) module.exports = GIO; else root.GIO = GIO;
 })(typeof self !== 'undefined' ? self : this);

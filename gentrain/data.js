@@ -3,15 +3,16 @@
 'use strict';
 const GIO = root.GIO || require('./sim.js');
 const GE = root.GEngine || require('./engine.js');
-const { P, NT, NC, NCF, NA } = GIO, SMW = GE.SMW, mulberry32 = GE.mulberry32;
+const { P, NT, NC, NCF, NA } = GIO, SMW = GE.SMW, SCB = GE.SCB, mulberry32 = GE.mulberry32;
 if (GE.NCF !== NCF) throw Error('sim.js 和 engine.js 的规则特征通道数不一致');
+if (GE.NSV !== GIO.NSV) throw Error('sim.js 和 engine.js 的价值头标量个数不一致');
 const DR = [-1, 1, 0, 0], DC = [0, 0, -1, 1];
 function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
 function splitByGame(recs, valFrac) { const tr = [], va = []; for (const r of recs) (hashStr(r.id) % 1000 < valFrac * 1000 ? va : tr).push(r); return { train: tr, val: va }; }
 const BUCKETS = [20, 23, 26];
 function bucketOf(v) { for (const b of BUCKETS) if (v <= b) return b; return P; }
 
-// 一批数据：x 是紧凑的 [B, hh, ww, nc]（旧模型 nc = 19，规则特征模型 42）；sm 每个样本 26 个 u32：[标签, w, vT, 地图格数, 可走格位图×22]
+// 一批数据：x 是紧凑的 [B, hh, ww, nc]（旧模型 nc = 19，规则特征模型 42）；sm 每个样本 SMW 个 u32：[标签, w, vT, 地图格数, 可走格位图×22, 价值头全局标量×NSV（f32，见 sim.js valueScalars）]
 function newBatch(cap, nc) { nc = nc || NC; const buf = new ArrayBuffer(cap * SMW * 4); return { cap, nc, B: 0, hh: P, ww: P, denom: 1, x: new Float32Array(cap * NT * nc), sm: new Uint32Array(buf), smf: new Float32Array(buf) }; }
 function writeMovable(g, p, sm, base, ww) {        // 己方且兵力 > 1 的格子（= 能出兵的格子）
   const W = g.W, own = g.owner, arm = g.army;
@@ -64,8 +65,8 @@ class Sampler {
           const r = (s / W) | 0, c = s - r * W, dir = (lab >> 1) & 3, rr = r + DR[dir], cc = c + DC[dir];
           if (rr < 0 || rr >= g.H || cc < 0 || cc >= W) return;           // 目标格出了地图（等价于旧版合法掩码检查）
           const xs = x.subarray(k * hw * NC, (k + 1) * hw * NC);
-          if (feat) GIO.buildObsF(g, p, mem, hist, xs, true, ww); else GIO.buildObs(g, p, mem, xs, true, ww);
-          const o = k * SMW; writeMovable(g, p, sm, o + 4, ww);
+          const sc = feat ? GIO.buildObsF(g, p, mem, hist, xs, true, ww) : GIO.buildObs(g, p, mem, xs, true, ww);
+          const o = k * SMW; writeMovable(g, p, sm, o + 4, ww); GIO.valueScalars(g, p, sc, smf, o + SCB);
           const win = (p === rp.R.winner), w = win ? 1 : self.loserW;
           sm[o] = (r * ww + c) * 8 + (lab & 7); smf[o + 1] = w; smf[o + 2] = win ? 1 : -1; smf[o + 3] = g.H * W;
           wsum += w; k++; got = true; rp.taken++;
@@ -104,8 +105,8 @@ async function playVsRandom(eng, recs, nGames, o) {
       const part = act.slice(s0, s0 + cap), B = part.length;
       batch.x.fill(0, 0, B * hw * NC); batch.sm.fill(0, 0, B * SMW);
       part.forEach((s, k) => { upd(s.g, 0, s.mem[0]); upd(s.g, 1, s.mem[1]); const xs = batch.x.subarray(k * hw * NC, (k + 1) * hw * NC);
-        if (feat) GIO.buildObsF(s.g, s.side, s.mem[s.side], s.hist, xs, true, ww); else GIO.buildObs(s.g, s.side, s.mem[s.side], xs, true, ww);
-        batch.smf[k * SMW + 3] = s.g.H * s.g.W; });
+        const sc = feat ? GIO.buildObsF(s.g, s.side, s.mem[s.side], s.hist, xs, true, ww) : GIO.buildObs(s.g, s.side, s.mem[s.side], xs, true, ww);
+        batch.smf[k * SMW + 3] = s.g.H * s.g.W; GIO.valueScalars(s.g, s.side, sc, batch.smf, k * SMW + SCB); });
       batch.B = B; batch.hh = hh; batch.ww = ww;
       const out = await eng.predict(batch);
       part.forEach((s, k) => {
@@ -140,15 +141,16 @@ function cleanCfg(cfg) { const c = { name: cfg.name, C: cfg.C, N: cfg.N }; if (c
 function snapToJson(snap, cfg, meta) {
   return JSON.stringify({ format: 'gio-imitation-v1', cfg: Object.assign(cleanCfg(cfg), { arch: archOf(cfg) }), meta: meta || {}, input: { P, NC: GE.inC(cfg) }, weights: snap.w.map(w => ({ shape: w.shape, data: f32ToB64(w.data) })) });
 }
-// 解析权重文件 → { cfg, meta, weights: [Float32Array...] }，并检查形状
+// 解析权重文件 → { cfg, meta, weights: [Float32Array...], legacy }，并检查形状。
+// v21 之前的文件没有价值头末尾追加的两个张量（全局标量），legacy = true 时 weights 比模型少这两个，engine.setWeights 会补 0（行为和以前完全一样）
 function parseWeights(json) {
   const o = typeof json === 'string' ? JSON.parse(json) : json;
   if (!o || o.format !== 'gio-imitation-v1') throw Error('不是本工具导出的权重文件');
   if (o.cfg && o.cfg.arch === ARCH_F) o.cfg.feat = 1;
-  const cfg = cleanCfg(o.cfg), lay = GE.layout(cfg);
-  if (o.weights.length !== lay.tensors.length) throw Error('权重个数不匹配：文件 ' + o.weights.length + ' vs 模型 ' + lay.tensors.length);
+  const cfg = cleanCfg(o.cfg), lay = GE.layout(cfg), nT = lay.tensors.length, legacy = o.weights.length === nT - lay.nNew;
+  if (o.weights.length !== nT && !legacy) throw Error('权重个数不匹配：文件 ' + o.weights.length + ' vs 模型 ' + nT);
   const weights = o.weights.map((w, i) => { if (JSON.stringify(w.shape) !== JSON.stringify(lay.tensors[i].shape)) throw Error('第 ' + i + ' 个权重形状不匹配'); return b64ToF32(w.data); });
-  return { cfg, meta: o.meta || {}, arch: o.cfg && o.cfg.arch, weights };
+  return { cfg, meta: o.meta || {}, arch: o.cfg && o.cfg.arch, weights, legacy };
 }
 
 const GD = { BUCKETS, bucketOf, hashStr, splitByGame, newBatch, Sampler, makeValSet, playVsRandom, chooseFromLogits, snapToJson, parseWeights, cleanCfg, f32ToB64, b64ToF32, ARCH, ARCH_F, archOf };
