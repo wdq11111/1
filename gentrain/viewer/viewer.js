@@ -89,7 +89,7 @@ async function onModelFile(k, ev) {
   try {
     if (!V.dev) throw Error('这个浏览器没有 WebGPU，跑不了模型');
     const pw = GD.parseWeights(await f.text());
-    const eng = await GEngine.Engine.create(V.dev, pw.cfg, 4); eng.setWeights(pw.weights);      // 导出的文件里价值头已经按原设置乘好，用引擎默认设置即可
+    const eng = await GEngine.Engine.create(V.dev, pw.cfg, 32); eng.setWeights(pw.weights);      // 导出的文件里价值头已经按原设置乘好，用引擎默认设置即可
     if (V.models[k]) V.models[k].eng.destroy();
     const step = pw.meta && pw.meta.step, rl = pw.meta && pw.meta.rl;
     const short = pw.cfg.name + (step != null ? ' · 第 ' + step + ' 步' : '') + (rl ? ' · 自我对弈 ' + rl.round + ' 轮' : '');
@@ -104,6 +104,7 @@ async function onModelFile(k, ev) {
 function sideCfg(p, temp) {
   const v = $('side' + p).value;
   if (v === 'R') return { kind: 'random', label: '随机走法' };
+  if (v === 'BOT') return { kind: 'bot', bot: GBOT.create(), label: '规则 bot' };
   const k = v === 'B' ? 1 : 0, m = V.models[k]; if (!m) return null;
   return { kind: 'model', model: m, temp, label: '模型 ' + v + ' · ' + m.short };
 }
@@ -124,7 +125,7 @@ async function runGame(base, sameMap) {
   $('gameInfo').textContent = (sameMap ? '同一张地图再来一局：' : '新的一局：') + game.mapLabel + '｜红方 ' + sides[0].label + ' vs 蓝方 ' + sides[1].label + (sides.some(s => s.kind === 'model') ? '｜温度 ' + temp : '');
   log('开局：' + game.mapLabel + '，红方 ' + sides[0].label + '，蓝方 ' + sides[1].label);
   setPlaying(true); refresh();
-  const batches = new Map(), t0 = performance.now();
+  const batches = new Map(), t0 = performance.now(), bst = sides.map(s => s.kind === 'bot' ? s.bot.newState() : null);
   try {
     for (let t = 0; t < maxTick && !g.over(); t++) {
       if (gen !== V.gen) return;          // 已经开了新的一局
@@ -142,11 +143,12 @@ async function runGame(base, sameMap) {
         ps.forEach((p, k) => { a[p] = GD.pickMove(g, p, mem[p], out.logits, k, hh, ww, rng, sides[p].temp); val[p] = out.v[k]; });
       }
       for (let p = 0; p < 2; p++) if (sides[p].kind === 'random') a[p] = GD.pickMove(g, p, mem[p], ZERO, 0, hh, ww, rng, 1);
+        else if (sides[p].kind === 'bot') a[p] = sides[p].bot.act(bst[p], g, p, mem[p], rng);
       const mv = a.map(x => { if (x < 0) return null; const d = GIO.decodeAction(g.W, x); return [d.s, d.e]; });
       game.vals.push(val);                  // vals[t] = 双方模型对 frames[t] 这个局面的估计
       GIO.playTick(g, a, hist);
       game.frames.push(snapshot(g, game.frames[game.frames.length - 1])); game.moves.push(mv);
-      if (!groups.size) await yieldNow();   // 随机对随机没有 GPU 等待，主动让一下
+      if (!groups.size) await yieldNow();   // 没有模型（bot / 随机）时没有 GPU 等待，主动让一下
     }
   } catch (e) { log('✖ 对局出错：' + (e.message || e)); console.error(e); }
   if (gen !== V.gen) return;
@@ -163,6 +165,31 @@ function onNew(sameMap) {
   else if ($('mapSrc').value !== 'random' && V.maps.length) { V.mapIdx = (Math.random() * V.maps.length) | 0; base = V.maps[V.mapIdx]; }
   else base = randomMap(GEngine.mulberry32((Date.now() & 0x7fffffff) ^ 0x2545f491));
   runGame(base, sameMap);
+}
+
+// ---------- 批量对战（不画画面，只统计胜负）----------
+function playerFor(p) {
+  const v = $('side' + p).value;
+  if (v === 'R') return { obj: GBOT.random(), label: '随机走法' };
+  if (v === 'BOT') return { obj: GBOT.create(), label: '规则 bot' };
+  const m = V.models[v === 'B' ? 1 : 0]; return m ? { obj: m.eng, label: '模型 ' + v + ' · ' + m.short } : null;
+}
+async function onPK() {
+  if (V.pk || V.exporting) return;
+  const A = playerFor(0), B = playerFor(1); if (!A || !B) { log('选了模型 B 但还没导入'); return; }
+  const n = Math.max(2, Math.min(400, parseInt($('pkN').value) || 16)), temp = Math.max(0, parseFloat($('temp').value) || 0), maxTick = Math.max(50, Math.min(5000, parseInt($('maxTick').value) || 1000));
+  const same = $('side0').value === $('side1').value && !/^(R|BOT)$/.test($('side0').value);
+  const maps = $('mapSrc').value !== 'random' && V.maps.length ? V.maps : Array.from({ length: n }, (_, i) => randomMap(GEngine.mulberry32(9173 + i * 7919 + (Date.now() & 0xffff))));
+  V.pk = { stop: false }; refresh(); const t0 = performance.now(); let lastUi = 0;
+  $('pkOut').textContent = '批量对战中…';
+  try {
+    const r = await GD.playGames(A.obj, same ? A.obj : B.obj, maps, n, { temp, maxTick, seed: (Date.now() & 0x7fffffff) | 1, stop: () => V.pk.stop,
+      onProgress: async (t) => { const now = performance.now(); if (now - lastUi > 300) { lastUi = now; $('pkOut').textContent = '批量对战中：第 ' + t + ' tick（共 ' + n + ' 局一起下，已用 ' + ((now - t0) / 1000).toFixed(0) + ' 秒）'; await yieldNow(); } } });
+    const dec = r.winA + r.loseA, msg = (V.pk.stop ? '（已停止，未下完的算超时）' : '') + 'A「' + A.label + '」vs B「' + B.label + '」，' + r.n + ' 局：A 胜 ' + r.winA + ' / B 胜 ' + r.loseA + ' / 超时 A 领先 ' + r.timeoutAhead + '、B 领先 ' + r.timeoutBehind +
+      (dec ? '｜A 胜率 ' + Math.round(100 * r.winA / dec) + '%（只算分出胜负的）' : '') + '｜平均 ' + r.ticks + ' tick，用时 ' + ((performance.now() - t0) / 1000).toFixed(0) + ' 秒（温度 ' + temp + '）';
+    $('pkOut').textContent = msg; log('批量对战：' + msg);
+  } catch (e) { $('pkOut').innerHTML = '<span class="bad">批量对战出错：' + esc(e.message || e) + '</span>'; log('✖ 批量对战出错：' + (e.message || e)); console.error(e); }
+  V.pk = null; refresh();
 }
 
 // ---------- 画面 ----------
@@ -443,12 +470,12 @@ async function onShare() {
 
 // ---------- 界面 ----------
 function refresh() {
-  const g = V.game, busy = V.exporting, canPlay = V.models[0] || V.models[1] || ($('side0').value === 'R' && $('side1').value === 'R');
+  const g = V.game, busy = V.exporting || !!V.pk, noModel = (v) => v === 'R' || v === 'BOT', canPlay = V.models[0] || V.models[1] || (noModel($('side0').value) && noModel($('side1').value));
   const haveMaps = $('mapSrc').value === 'random' || V.maps.length > 0;
   $('btnNew').disabled = busy || !canPlay || !haveMaps; $('btnSame').disabled = busy || !canPlay || !g;
   for (const id of ['btnPlay', 'btnBack', 'btnFwd', 'seek']) $(id).disabled = busy || !g;
-  $('btnExport').disabled = busy || !g || !g.done; $('btnCancel').disabled = !busy;
-  for (const id of ['fileA', 'fileB', 'mapSrc', 'mapFile', 'side0', 'side1', 'temp', 'maxTick', 'res', 'range', 'view', 'arrows', 'speed']) $(id).disabled = busy;
+  $('btnExport').disabled = busy || !g || !g.done; $('btnCancel').disabled = !V.exporting; $('btnPK').disabled = busy || !canPlay || !haveMaps; $('btnPKStop').disabled = !V.pk;
+  for (const id of ['fileA', 'fileB', 'mapSrc', 'mapFile', 'side0', 'side1', 'temp', 'maxTick', 'res', 'range', 'view', 'arrows', 'speed', 'pkN']) $(id).disabled = busy;
   updateExportInfo();
 }
 async function main() {
@@ -468,6 +495,7 @@ async function main() {
   $('view').addEventListener('change', () => { V.view = $('view').value; V.dirty = true; });
   $('arrows').addEventListener('change', () => { V.arrows = $('arrows').checked; V.dirty = true; });
   $('res').addEventListener('change', updateExportInfo); $('range').addEventListener('change', updateExportInfo);
+  $('btnPK').onclick = onPK; $('btnPKStop').onclick = () => { if (V.pk) V.pk.stop = true; };
   $('btnExport').onclick = onExport; $('btnCancel').onclick = () => { V.cancelExport = true; }; $('btnShare').onclick = onShare;
   document.addEventListener('keydown', (e) => {
     if (e.target && /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== 'range') return;

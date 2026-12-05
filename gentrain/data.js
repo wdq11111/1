@@ -67,7 +67,7 @@ class Sampler {
           const xs = x.subarray(k * hw * NC, (k + 1) * hw * NC);
           const sc = feat ? GIO.buildObsF(g, p, mem, hist, xs, true, ww) : GIO.buildObs(g, p, mem, xs, true, ww);
           const o = k * SMW; writeMovable(g, p, sm, o + 4, ww); GIO.valueScalars(g, p, sc, smf, o + SCB);
-          const win = (p === rp.R.winner), w = win ? 1 : self.loserW;
+          const win = (p === rp.R.winner), w = (rp.R.onlyP != null && p !== rp.R.onlyP) ? 0 : win ? 1 : self.loserW;     // onlyP：只学这一方的走法（自我对弈里对 bot 的局，默认不学 bot 的）
           sm[o] = (r * ww + c) * 8 + (lab & 7); smf[o + 1] = w; smf[o + 2] = win ? 1 : -1; smf[o + 3] = g.H * W;
           wsum += w; k++; got = true; rp.taken++;
         });
@@ -153,17 +153,21 @@ function makeRecord(base, moves, winner, id) {
     cityArmies: base.cityArmies, mv, nmoves: mv.length / 5, afks: [], selfPlay: 1 };
 }
 // 批量对局：engA 下每局的 aSide 那一方（第 i 局 aSide = i % 2，两边轮换），engB 下另一方。engA === engB 时是自我对弈（一次推理两边一起算）。
+// engA / engB 也可以是规则 bot（bot.js：isBot、newState、act），bot 每局每方各有自己的状态。
 // o：{ temp, tempB, maxTick, seed, record（记录分出胜负的对局）, recordAll（测试用：超时的也记录）, onProgress(tick), stop(), debugObs }
 // 返回 { games: [{ winner, aSide, ticks, rec }], winA, loseA, timeoutAhead, timeoutBehind, n, ticks }（结果都从 A 的角度）
 async function playGames(engA, engB, recs, nGames, o) {
   o = o || {}; const rng = mulberry32(o.seed || 7), maxTick = o.maxTick || 1000, tA = o.temp == null ? 1 : o.temp, tB = o.tempB == null ? tA : o.tempB, same = engA === engB;
-  const feat = !!(engA.cfg && engA.cfg.feat), NCx = feat ? NCF : GIO.NC, upd = feat ? GIO.updateMemF : GIO.updateMem;
-  if (!same && !!(engB.cfg && engB.cfg.feat) !== feat) throw Error('两个模型的输入不一样（一个有规则特征，一个没有），不能互打');
+  const engs = [engA, engB].filter(e => !e.isBot), feat = engs.length ? !!(engs[0].cfg && engs[0].cfg.feat) : true, NCx = feat ? NCF : GIO.NC;
+  const upd = GIO.updateMemF;      // 整张更新记忆：规则特征模型和 bot 要用敌方记忆；旧模型只读其中的山/城，和训练时的结果一样
+  if (engs.length === 2 && !same && !!(engB.cfg && engB.cfg.feat) !== feat) throw Error('两个模型的输入不一样（一个有规则特征，一个没有），不能互打');
   const games = [];
   for (let i = 0; i < nGames; i++) { const base = recs[(rng() * recs.length) | 0], g = new GIO.Game(base);
-    games.push({ i, base, g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], aSide: i % 2, a: [-1, -1], moves: o.record || o.recordAll ? [] : null, ticks: 0 }); }
+    const aSide = i % 2, pl = (p) => (same || p === aSide ? engA : engB), bst = [0, 1].map(p => pl(p).isBot ? pl(p).newState() : null);
+    games.push({ i, base, g, mem: [GIO.newMem(g.n), GIO.newMem(g.n)], hist: [GIO.newHist(), GIO.newHist()], aSide, bst, a: [-1, -1], moves: o.record || o.recordAll ? [] : null, ticks: 0 }); }
   const batches = new Map(), getBatch = (eng) => { let b = batches.get(eng); if (!b) { b = newBatch(eng.Bcap, NCx); batches.set(eng, b); } return b; };
   async function run(eng, req, temp, hh, ww) {
+    if (eng.isBot) { for (const [s, p] of req) s.a[p] = eng.act(s.bst[p], s.g, p, s.mem[p], rng); return; }
     const cap = eng.Bcap, hw = hh * ww, batch = getBatch(eng);
     for (let s0 = 0; s0 < req.length; s0 += cap) {
       const part = req.slice(s0, s0 + cap), B = part.length;

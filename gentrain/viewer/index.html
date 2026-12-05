@@ -27,7 +27,7 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 </head>
 <body><div class="wrap">
 <h1>对局观看 · 录像</h1>
-<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v1</span> · <a href="../">← 回训练页</a></div>
+<div class="sub">导入训练页导出的模型权重，在真实地图上看 AI 下棋：倍速回放、战争迷雾视角、导出 MP4 · <span id="backend" class="tag">检测中…</span> <span class="tag">版本 v2</span> · <a href="../">← 回训练页</a></div>
 
 <div class="card"><h2><span class="n">1</span>模型和地图</h2>
  <div class="row"><label class="file">导入模型 A（.json）<input id="fileA" type="file" accept=".json,application/json"></label><span id="infoA" class="mut">还没导入</span></div>
@@ -38,10 +38,12 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 </div>
 
 <div class="card"><h2><span class="n">2</span>对局</h2>
- <div class="row"><label>红方 <select id="side0"><option value="A">模型 A</option><option value="B">模型 B</option><option value="R">随机走法</option></select></label>
-  <label>蓝方 <select id="side1"><option value="A">模型 A</option><option value="B">模型 B</option><option value="R">随机走法</option></select></label>
+ <div class="row"><label>红方 <select id="side0"><option value="A">模型 A</option><option value="B">模型 B</option><option value="BOT">规则 bot</option><option value="R">随机走法</option></select></label>
+  <label>蓝方 <select id="side1"><option value="A">模型 A</option><option value="B">模型 B</option><option value="BOT">规则 bot</option><option value="R">随机走法</option></select></label>
   <label>温度 <input id="temp" type="number" value="0.5" step="0.1" min="0" max="3"></label><label>最长 tick <input id="maxTick" type="number" value="1000" step="100" min="50" max="5000"></label></div>
  <div class="row"><button id="btnNew" disabled>换一张地图开一局</button><button id="btnSame" class="sec" disabled>同一张地图再来一局</button></div>
+ <div class="row"><label>批量对战局数 <input id="pkN" type="number" value="16" min="2" max="400" step="2"></label><button id="btnPK" class="sec" disabled>批量对战（不看画面，只出胜率）</button><button id="btnPKStop" class="stop" disabled>停止</button></div>
+ <div id="pkOut" class="mut">红方的设置记作 A、蓝方的设置记作 B；批量对战里两边轮流先后手、每局换地图，结果按 A/B 统计。</div>
  <div id="gameInfo" class="mut">温度 0 = 每步都走模型最想走的那步；越大越随机。边算边播，不用等整局算完。</div>
 </div>
 
@@ -65,8 +67,9 @@ progress{width:100%;height:10px;accent-color:var(--acc)}
 
 <div class="card"><h2>日志</h2><textarea id="log" readonly></textarea></div>
 </div>
-<script src="../sim.js?v=23"></script>
-<script src="../engine.js?v=23"></script>
-<script src="../data.js?v=23"></script>
-<script src="viewer.js?v=1"></script>
+<script src="../sim.js?v=24"></script>
+<script src="../engine.js?v=24"></script>
+<script src="../bot.js?v=24"></script>
+<script src="../data.js?v=24"></script>
+<script src="viewer.js?v=2"></script>
 </body></html>
