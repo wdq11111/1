@@ -88,7 +88,12 @@ async function onModelFile(k, ev) {
   const info = $(k ? 'infoB' : 'infoA'); info.textContent = '载入中…';
   try {
     if (!V.dev) throw Error('这个浏览器没有 WebGPU，跑不了模型');
-    const pw = GD.parseWeights(await f.text());
+    const head = new Uint8Array(await f.slice(0, 2).arrayBuffer());
+    if (head[0] === 0x1f && head[1] === 0x8b) throw Error('这是压缩的对局数据文件（.gz），不是模型权重。权重是训练页“导出权重”得到的 .json');
+    const text = await f.text(); let obj;
+    try { obj = JSON.parse(text); } catch (e) { throw Error(/^\s*\{[^\n]*\}\s*\n\s*\{/.test(text.slice(0, 200000)) ? '这是对局数据文件（一行一局），不是模型权重' : '文件不是完整的 JSON（' + (f.size / 1048576).toFixed(2) + ' MB），可能没下载完整'); }
+    if (!obj || obj.format !== 'gio-imitation-v1') throw Error('不是本项目的模型权重文件（格式：' + (obj && obj.format || '无') + '）');
+    const pw = GD.parseWeights(obj);
     const eng = await GEngine.Engine.create(V.dev, pw.cfg, 32); eng.setWeights(pw.weights);      // 导出的文件里价值头已经按原设置乘好，用引擎默认设置即可
     if (V.models[k]) V.models[k].eng.destroy();
     const step = pw.meta && pw.meta.step, rl = pw.meta && pw.meta.rl;
