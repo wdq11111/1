@@ -1,12 +1,12 @@
 /* app.js — 页面逻辑：数据、训练循环、存档/续训、验证、测速、对局 */
 (function () {
 'use strict';
-const VERSION = 'v22';
+const VERSION = 'v23';
 const $ = (id) => document.getElementById(id);
 const D = { all: [], train: [], val: [], trainMoves: 0, cached: false };
 const T = { dev: null, eng: null, cfg: null, step: 0, samples: 0, hist: [], valHist: [], ema: null, running: false, finishing: false, busy: false, stopRequested: false, spsEma: 0, hasCkpt: false, ckStep: 0 };
 const SYNC = 8, CKPT_MS = 30000, STALL_MS = 60000, VAL_BS = 64, VAL_N = 4096, MB = 1048576;     // 验证 4096 个局面：前 2048 个和 v10 起同一套
-const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vRead', 'vBack'];
+const SETTING_IDS = ['preset', 'bs', 'lr', 'total', 'valEvery', 'psample', 'loserW', 'vW', 'vRead', 'vBack', 'rlGames', 'rlSteps', 'rlLr', 'rlHuman', 'rlTemp', 'rlTick', 'rlEvalEvery', 'rlEvalGames'];
 const editedSettings = new Set();
 let restarting = false, wakeLock = null, wdTimer = null;
 
@@ -23,6 +23,7 @@ function refreshButtons() {
   $('btnTrain').disabled = !gpu || !hasData || run || busy; $('btnResume').disabled = !gpu || !hasData || run || busy || !T.hasCkpt;
   $('btnStop').disabled = !T.running || busy; $('btnBench').disabled = !gpu || !hasData || run || busy;
   $('btnPlay').disabled = !T.eng || !hasData || run || busy; $('btnExport').disabled = !T.eng || run || busy; $('btnSave').disabled = !T.eng || run || busy;
+  $('btnRL').disabled = !gpu || !hasData || run || busy || (!T.eng && !T.hasCkpt); $('btnRLRef').disabled = !T.eng || run || busy; $('btnRLStop').disabled = !T.running || busy;
   for (const id of [...SETTING_IDS, 'dataFile', 'maxGames', 'impFile', 'btnClear', 'btnCached']) $(id).disabled = run || busy;
 }
 function getSettings() { const o = {}; SETTING_IDS.forEach(k => o[k] = $(k).value); o.ver = VERSION; return o; }
@@ -68,7 +69,7 @@ async function makeEngine(cfg, bs) {
   log('建好模型 ' + cfg.name + '：参数 ' + T.eng.n + '，GPU 缓冲 ' + (T.eng.bytes / MB).toFixed(0) + ' MB，用时 ' + ((performance.now() - t0) / 1000).toFixed(1) + ' 秒');
 }
 async function newModel(cfg) {
-  await makeEngine(cfg, batchSize());
+  await makeEngine(cfg, batchSize()); T.rlMode = false; await rlReset(true);
   T.step = 0; T.samples = 0; T.hist = []; T.valHist = []; T.ema = null; T.nEma = 0; refreshStats(); drawChart();     // nEma = 0：新训练头几个读数直接取均值，曲线不从 0 爬起
 }
 async function ensureCapacity(bs) {          // 批大小比引擎容量大：带着权重和 Adam 重建
@@ -139,7 +140,7 @@ async function checkpoint(quiet) {
   try {
     const snap = await T.eng.snapshot(), cfg = Object.assign(GD.cleanCfg(T.cfg), { arch: GD.archOf(T.cfg) }), at = Date.now();
     await idbPut('ckpt', { json: GD.snapToJson(snap, T.cfg, { step: T.step, samples: T.samples }), adam: snap.adam, ema: snap.ema, step: T.step, samples: T.samples, cfg,
-      hist: T.hist.slice(-3000), valHist: T.valHist.slice(), settings: getSettings(), at, ver: VERSION });
+      hist: T.hist.slice(-3000), valHist: T.valHist.slice(), settings: getSettings(), at, ver: VERSION, mode: T.rlMode ? 'rl' : 'train' });
     T.hasCkpt = true; T.ckStep = T.step; setCkInfo(T.step, at); if (!quiet) log('已存到本机（第 ' + T.step + ' 步）'); refreshButtons(); return true;
   } catch (e) { log('存档失败：' + (e.message || e)); return false; }
 }
@@ -188,7 +189,7 @@ async function autoResumeIfNeeded() {
   const why = a.why; a.why = ''; autoSet(a);
   log('⟳ 自动续跑（第 ' + a.restarts + ' 次）：从第 ' + c.step + ' 步恢复' + (why ? '。上次中断原因：' + why : ''));
   if (!(await loadCachedData(true))) { autoOff(); return false; }
-  applySettings(a.settings || c.settings); await onResume(true); return true;
+  applySettings(a.settings || c.settings); await onResume(true, a.mode); return true;
 }
 async function startWake() { try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { log('屏幕常亮没拿到：' + (e.message || e)); } }
 function stopWake() { try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (e) {} }
@@ -196,7 +197,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && T.r
 
 // ---------- 训练 ----------
 // 用哪份权重：最近一次验证里 top-1 更高的那份（平均权重 / 当前权重）
-const rawBetter = () => { const v = T.valHist[T.valHist.length - 1]; return !!(v && v.raw1 != null && v.raw1 > v.top1); };
+const rawBetter = () => { if (T.rlMode) return true; const v = T.valHist[T.valHist.length - 1]; return !!(v && v.raw1 != null && v.raw1 > v.top1); };
 const withBest = (fn) => rawBetter() ? fn() : T.eng.withEma(fn);
 function onMetrics(m) {
   if (!m) return;
@@ -220,7 +221,7 @@ async function validate(valSet) {
 }
 async function trainLoop() {
   if (T.running || T.finishing || restarting) return;
-  T.running = true; T.stopRequested = false; T.gpuLost = false; T.bad = 0; refreshButtons();
+  T.running = true; T.stopRequested = false; T.gpuLost = false; T.bad = 0; T.rlMode = false; refreshButtons();
   const bs = batchSize(), total = parseInt($('total').value) || 30000, valEvery = Math.max(50, parseInt($('valEvery').value) || 500);
   const lrBase = (parseFloat($('lr').value) || 1e-3) * Math.sqrt(bs / 64);
   $('bs').value = bs;
@@ -233,7 +234,7 @@ async function trainLoop() {
     // 同时推进 256 局；每局最多取 96 个样本就换一局（随机起点），对局阶段的分布从头到尾保持不变，和验证集接近
     const S = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
     const saved = await checkpoint(true);       // 先存一次，之后出错才能自动续跑
-    const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, settings: getSettings(), ver: VERSION }));
+    const prev = autoGet() || {}; autoSet(Object.assign(prev, { on: saved && D.cached && !T.stopRequested ? 1 : 0, mode: 'train', settings: getSettings(), ver: VERSION }));
     if (!saved) log('⚠ 初始存档没写进去，这次出错不会自动续跑；请注意导出权重。');
     const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
     log('开始训练：' + T.cfg.name + '（' + T.eng.n + ' 参数），批 ' + bs + '，学习率 ' + lrBase.toPrecision(3) + '，从第 ' + T.step + ' 步到第 ' + total + ' 步');
@@ -294,11 +295,9 @@ async function onTrain() {
   catch (e) { log('✖ 建模型失败：' + (e.message || e)); setBusy(false); return; }
   setBusy(false); trainLoop();
 }
-async function onResume(automatic) {
-  if (T.running || T.finishing || T.busy || restarting) return;
-  setBusy(true); let ok = false;
-  try {
-    const c = await idbGet('ckpt'); if (!c) { log('本机没有存档'); return; }
+// 从本机存档载入模型（不开始训练）
+async function loadCkpt(automatic) {
+    const c = await idbGet('ckpt'); if (!c) { log('本机没有存档'); return false; }
     if (automatic !== true && c.settings) { const s = Object.assign({}, c.settings), cur = getSettings(); for (const k of editedSettings) s[k] = cur[k]; applySettings(s); }
     const pw = GD.parseWeights(c.json);
     await makeEngine(pw.cfg, batchSize()); T.eng.setWeights(pw.weights);
@@ -309,10 +308,137 @@ async function onResume(automatic) {
     if (pw.arch && pw.arch !== GD.archOf(pw.cfg)) log('提示：这是旧版（v1）权重，能载入，但效果会和原来略有不同。');
     log('已从存档恢复到第 ' + T.step + ' 步（' + pw.cfg.name + (adamOk ? '，含 Adam 动量' : '，没有 Adam 动量') + (c.ver ? '，存档版本 ' + c.ver : '，v14 或更早的存档') + '）');
     if (automatic !== true) autoSet({ on: 0, tries: 0, restarts: 0 });
-    drawChart(); refreshStats(); ok = true;
-  } catch (e) { autoOff(); log('✖ 恢复失败：' + (e.message || e)); }
+    T.rlMode = c.mode === 'rl';
+    drawChart(); refreshStats(); return true;
+}
+async function onResume(automatic, mode) {
+  if (T.running || T.finishing || T.busy || restarting) return;
+  setBusy(true); let ok = false;
+  try { ok = await loadCkpt(automatic); } catch (e) { autoOff(); log('✖ 恢复失败：' + (e.message || e)); }
   finally { setBusy(false); }
-  if (ok) trainLoop();
+  if (ok) { if (mode === 'rl') onRL(true); else trainLoop(); }
+}
+
+// ---------- 自我对弈（强化学习，实验） ----------
+// 第一版求稳：当前模型自己和自己下（按温度采样），分出胜负的对局放进缓冲（最近几轮的）。训练时只学赢家的走法（输家的局面只训练价值头），
+// 并按比例混入人类数据，免得越练越偏、把人类的下法忘掉。每隔几轮和“起点模型”（开始自我对弈时的权重）对打，胜率 > 50% 才说明变强了。
+const RL = { ref: null, refStep: 0, refName: '', n: 0, round: 0, buf: [], evalHist: [], refEng: null };
+const RL_BUF_ROUNDS = 4, RL_EVAL_TEMP = 0.5, RL_EVAL_SEED = 4242;
+function rlCfg() {
+  const g = (id, d, lo, hi) => { const x = parseFloat($(id).value); return isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
+  return { games: Math.round(g('rlGames', 32, 2, 256)), steps: Math.round(g('rlSteps', 100, 0, 5000)), lr: g('rlLr', 1e-4, 1e-6, 1e-2), human: g('rlHuman', 0.5, 0, 1), temp: g('rlTemp', 1, 0, 3),
+    maxTick: Math.round(g('rlTick', 1000, 100, 5000)), evalEvery: Math.round(g('rlEvalEvery', 5, 1, 1000)), evalGames: Math.round(g('rlEvalGames', 32, 2, 256)) };
+}
+const rlRate = (e) => e.win + e.lose ? (100 * e.win / (e.win + e.lose)).toFixed(0) + '%' : '–';
+function rlShow() {
+  const e = RL.evalHist[RL.evalHist.length - 1];
+  $('rlOut').textContent = !RL.ref ? '还没开始。开始时会把当前模型存成“起点模型”，之后定期和它对打看胜率。'
+    : '起点模型：第 ' + RL.refStep + ' 步 · 已进行 ' + RL.round + ' 轮 · 缓冲 ' + RL.buf.length + ' 局' + (e ? ' · 最近一次评估（第 ' + e.round + ' 轮）：胜 ' + e.win + ' / 负 ' + e.lose + ' / 超时 ' + (e.ta + e.tb) + '，胜率 ' + rlRate(e) : ' · 还没评估过');
+}
+async function rlProbe() {          // 启动时显示上次自我对弈的进度
+  try { const st = await idbGet('rl'); if (st && st.ref) { RL.ref = st.ref instanceof Float32Array ? st.ref : Float32Array.from(st.ref); RL.refStep = st.refStep; RL.refName = st.refName; RL.n = st.n; RL.round = st.round || 0; RL.evalHist = st.evalHist || []; } } catch (e) {}
+  rlShow();
+}
+async function rlSave() { if (!RL.ref) return; try { await idbPut('rl', { ref: RL.ref, refStep: RL.refStep, refName: RL.refName, n: RL.n, round: RL.round, evalHist: RL.evalHist.slice(-500), at: Date.now(), ver: VERSION }); } catch (e) { log('自我对弈的进度没存上：' + (e.message || e)); } }
+async function rlReset(clearIdb) {
+  RL.ref = null; RL.refStep = 0; RL.refName = ''; RL.n = 0; RL.round = 0; RL.buf = []; RL.evalHist = []; if (RL.refEng) { RL.refEng.destroy(); RL.refEng = null; }
+  if (clearIdb) { try { await idbDel('rl'); } catch (e) {} } rlShow();
+}
+async function rlSetRef() {          // 当前权重 → 起点模型（之后的评估都和它对打）
+  const snap = await T.eng.snapshot(), w = new Float32Array(T.eng.n); snap.w.forEach((t, i) => w.set(t.data, T.eng.lay.tensors[i].off));
+  await rlReset(false); RL.ref = w; RL.refStep = T.step; RL.refName = T.cfg.name; RL.n = T.eng.n;
+}
+async function onRLRef() {
+  if (!T.eng || T.running || T.busy) return; setBusy(true);
+  try { await rlSetRef(); await rlSave(); log('起点模型改成当前权重（第 ' + T.step + ' 步），评估记录清空'); } catch (e) { log('设置起点失败：' + (e.message || e)); }
+  setBusy(false); rlShow();
+}
+async function onRL(automatic) {
+  if (T.running || T.finishing || T.busy || restarting) return;
+  if (!D.train.length) { log('先载入数据：自我对弈用里面的真实地图，训练时还要混人类数据'); return; }
+  setBusy(true); let ok = false;
+  try {
+    if (!T.eng) { if (!T.hasCkpt) { log('先训练一个模型（或导入权重）再开始自我对弈'); return; } if (!(await loadCkpt(automatic))) return; }
+    if (!(RL.ref && RL.refName === T.cfg.name && RL.n === T.eng.n)) {
+      let st = null; try { st = await idbGet('rl'); } catch (e) {}
+      if (st && st.ref && st.refName === T.cfg.name && st.n === T.eng.n) {
+        RL.ref = st.ref instanceof Float32Array ? st.ref : Float32Array.from(st.ref); RL.refStep = st.refStep; RL.refName = st.refName; RL.n = st.n; RL.round = st.round || 0; RL.evalHist = st.evalHist || []; RL.buf = [];
+        log('接着上次的自我对弈：已进行 ' + RL.round + ' 轮，起点模型是第 ' + RL.refStep + ' 步（对局缓冲会重新攒）');
+      } else {
+        if (!T.rlMode && !rawBetter()) { const snap = await T.eng.snapshot(); T.eng.setWeights(snap.emaW.map(t => t.data)); log('从平均权重开始（最近一次验证它的 top-1 更高）'); }
+        await rlSetRef(); await rlSave(); log('起点模型 = 当前权重（第 ' + T.step + ' 步）。之后的评估都是和它对打。');
+      }
+    }
+    ok = true;
+  } catch (e) { log('✖ 自我对弈没能开始：' + (e.message || e)); }
+  finally { setBusy(false); }
+  if (ok) { rlShow(); rlLoop(); }
+}
+async function rlEval(c, maps, prog) {
+  if (!RL.refEng) {
+    const cap = Math.min(64, Math.max(16, c.evalGames)), mem = GEngine.memEstimate(T.cfg, cap);
+    if (T.eng.bytes + mem > 1500 * MB) { log('⚠ 评估跳过：再建一个起点模型需要约 ' + (mem / MB).toFixed(0) + ' MB GPU 缓冲，太多了'); return; }
+    RL.refEng = await GEngine.Engine.create(T.dev, T.cfg, cap); RL.refEng.setWeights(RL.ref);
+  }
+  const v = valueCfg(); RL.refEng.setValueCfg(v.vw, v.vb, v.vp);
+  const t0 = performance.now();
+  const r = await GD.playGames(T.eng, RL.refEng, maps, c.evalGames, { temp: RL_EVAL_TEMP, maxTick: c.maxTick, seed: RL_EVAL_SEED, onProgress: prog, stop: () => !T.running });
+  if (!T.running) return;
+  const e = { round: RL.round, step: T.step, win: r.winA, lose: r.loseA, ta: r.timeoutAhead, tb: r.timeoutBehind, n: r.n, ticks: r.ticks };
+  RL.evalHist.push(e);
+  log('评估（当前模型 vs 起点模型，' + r.n + ' 局，先后手各一半，温度 ' + RL_EVAL_TEMP + '，每次同一批地图）：胜 ' + e.win + ' / 负 ' + e.lose + ' / 超时领先 ' + e.ta + ' / 超时落后 ' + e.tb + ' → 胜率 ' + rlRate(e) + '（只算分出胜负的；50% = 和起点一样强），平均 ' + r.ticks + ' tick，' + ((performance.now() - t0) / 1000).toFixed(0) + ' 秒');
+}
+async function rlLoop() {
+  if (T.running || T.finishing || restarting) return;
+  T.running = true; T.stopRequested = false; T.gpuLost = false; T.bad = 0; T.rlMode = true; refreshButtons();
+  const c = rlCfg(), bs = batchSize(), lr = c.lr * Math.sqrt(bs / 64), rng = GEngine.mulberry32((Date.now() & 0xffff) + 1);
+  $('bs').value = bs;
+  let failed = false;
+  const prog = async () => { touch(); while (document.hidden && T.running) { touch(); await sleep(500); } await yieldNow(); };
+  try {
+    heartbeat('自我对弈开始'); startWatchdog(); await startWake();
+    await ensureCapacity(bs); applyValueCfg();
+    const feat = !!T.cfg.feat, maps = D.train, evalMaps = D.val.length ? D.val : D.train;
+    const human = new GD.Sampler(D.train, { pSample: parseFloat($('psample').value) || 0.3, poolSize: 256, maxTake: 96, loserW: parseFloat($('loserW').value) || 0, seed: Date.now() & 0xffff, feat });
+    const saved = await checkpoint(true);
+    autoSet(Object.assign(autoGet() || {}, { on: saved && D.cached && !T.stopRequested ? 1 : 0, mode: 'rl', settings: getSettings(), ver: VERSION }));
+    const valSet = D.val.length ? GD.makeValSet(D.val, VAL_N / VAL_BS, VAL_BS, 777, feat) : null;
+    log('开始自我对弈：每轮 ' + c.games + ' 局（温度 ' + c.temp + '，最长 ' + c.maxTick + ' tick）→ 训练 ' + c.steps + ' 步（批 ' + bs + '，学习率 ' + lr.toPrecision(2) + '，约 ' + Math.round(c.human * 100) + '% 的批来自人类数据，自我对弈的批只学赢家的走法）；每 ' + c.evalEvery + ' 轮和起点模型（第 ' + RL.refStep + ' 步）对打 ' + c.evalGames + ' 局');
+    while (T.running) {
+      const round = RL.round + 1, t0 = performance.now(); heartbeat('自我对弈第 ' + round + ' 轮');
+      const r = await GD.playGames(T.eng, T.eng, maps, c.games, { temp: c.temp, maxTick: c.maxTick, seed: ((Date.now() & 0xfffff) * 31 + round) | 0, record: true, onProgress: prog, stop: () => !T.running });
+      if (!T.running || restarting) break;
+      const recs = r.games.filter(G => G.rec).map(G => G.rec); RL.buf.push(...recs); while (RL.buf.length > c.games * RL_BUF_ROUNDS) RL.buf.shift();
+      const t1 = performance.now(); let nTrain = 0;
+      if (RL.buf.length && c.steps > 0) {
+        const sp = new GD.Sampler(RL.buf, { pSample: 0.3, poolSize: 64, maxTake: 48, loserW: 0, seed: (round * 7919) & 0xffff, feat });
+        for (let i = 0; i < c.steps && T.running; i++) {
+          const batch = (rng() < c.human ? human : sp).nextBatch(bs);
+          T.eng.trainStep(batch, lr, 1); T.step++; T.samples += bs; nTrain++;
+          if (T.step % SYNC === 0) { const m = await T.eng.sync(); if (restarting) return; onMetrics(m); touch(); refreshStats(); }
+          await yieldNow();
+        }
+        if (nTrain) { const m = await T.eng.finish(); if (restarting) return; onMetrics(m); refreshStats(); }      // 每轮结束拿一次读数（日志里的损失）
+      }
+      RL.round = round;
+      log('自我对弈第 ' + round + ' 轮：分出胜负 ' + recs.length + ' 局，超时 ' + (r.n - recs.length) + ' 局（超时的不学），平均 ' + r.ticks + ' tick，下棋 ' + ((t1 - t0) / 1000).toFixed(0) + ' 秒｜训练 ' + nTrain + ' 步，' + ((performance.now() - t1) / 1000).toFixed(0) + ' 秒｜缓冲 ' + RL.buf.length + ' 局｜损失 ' + fmt(T.ema));
+      if (!recs.length && r.n) log('⚠ 这一轮一局都没分出胜负：可以加大“最长 tick”');
+      if (T.running && round % c.evalEvery === 0) { await rlEval(c, evalMaps, prog); if (valSet && T.running) await validate(valSet); }
+      await checkpoint(true); await rlSave(); rlShow(); drawChart(); touch();
+    }
+  } catch (e) {
+    failed = true; log('✖ 自我对弈出错：' + (e.message || e)); console.error(e);
+    if (!restarting) autoRestart(e.message || String(e)); return;
+  } finally {
+    if (RL.refEng) { RL.refEng.destroy(); RL.refEng = null; }
+    if (!restarting) {
+      T.running = false; T.finishing = true; refreshButtons(); stopWake(); touch();
+      try { if (!failed && T.eng) { onMetrics(await T.eng.finish()); await checkpoint(true); await rlSave(); } } catch (e) { log('最后一次存档失败，保留上一次存档：' + (e.message || e)); }
+      autoOff(); heartbeatEnd(); stopWatchdog(); T.finishing = false; drawChart(); refreshStats(); rlShow();
+      log('自我对弈已停止（第 ' + RL.round + ' 轮，第 ' + T.step + ' 步），存档已更新');
+      refreshButtons();
+    }
+  }
 }
 
 // ---------- 测速：每个模型用同样的真实数据批训练约 2 秒 ----------
@@ -377,13 +503,13 @@ function bakeValueRead(ws) {      // 导出用：价值头“读主干特征”�
   return ws.map((w, k) => k === i ? { shape: w.shape, data: w.data.map(x => x * vp) } : w);
 }
 async function onExport() {
-  try { const snap = await T.eng.snapshot(), raw = rawBetter(), json = GD.snapToJson({ w: bakeValueRead(raw ? snap.w : snap.emaW) }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: raw ? 'current' : 'ema', valueRead: T.eng.vp }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
+  try { const snap = await T.eng.snapshot(), raw = rawBetter(), json = GD.snapToJson({ w: bakeValueRead(raw ? snap.w : snap.emaW) }, T.cfg, { step: T.step, samples: T.samples, time: new Date().toISOString(), weights: raw ? 'current' : 'ema', valueRead: T.eng.vp, rl: T.rlMode ? { round: RL.round, refStep: RL.refStep, lastEval: RL.evalHist[RL.evalHist.length - 1] || null } : undefined }), name = 'gio-weights-' + T.cfg.name + '-step' + T.step + '.json';
     await saveFile(name, json); log('已导出 ' + name + '（' + (json.length / MB).toFixed(2) + ' MB）'); }
   catch (e) { log('导出没有完成：' + ((e && (e.message || e.code)) || e)); }
 }
 async function onImport(ev) {
   const f = ev.target.files[0]; if (!f) return; setBusy(true);
-  try { const pw = GD.parseWeights(await f.text()); await makeEngine(pw.cfg, batchSize()); T.eng.setWeights(pw.weights);
+  try { const pw = GD.parseWeights(await f.text()); await makeEngine(pw.cfg, batchSize()); T.eng.setWeights(pw.weights); T.rlMode = !!(pw.meta && pw.meta.rl); await rlReset(true);
     T.step = pw.meta.step || 0; T.samples = pw.meta.samples || 0; T.hist = []; T.valHist = []; T.ema = null; T.nEma = 0;
     if (pw.cfg.name in GEngine.PRESETS) $('preset').value = pw.cfg.name; showModelInfo();
     log('已导入权重：' + f.name + '（' + pw.cfg.name + '，第 ' + T.step + ' 步）。可以对局测试；要接着训练，先“存到本机”再“从存档继续”。'); refreshStats(); drawChart(); }
@@ -393,7 +519,7 @@ async function onImport(ev) {
 let clearArmed = 0;
 async function onClear() {
   const b = $('btnClear'); if (!clearArmed) { clearArmed = 1; b.textContent = '再点一次确认清除'; setTimeout(() => { clearArmed = 0; b.textContent = '清除本机存档'; }, 3000); return; }
-  clearArmed = 0; b.textContent = '清除本机存档'; try { await idbDel('ckpt'); } catch (e) {} T.hasCkpt = false; T.ckStep = 0; autoOff(); $('ckInfo').textContent = '本机存档：已清除'; refreshButtons(); log('已清除本机存档');
+  clearArmed = 0; b.textContent = '清除本机存档'; try { await idbDel('ckpt'); } catch (e) {} await rlReset(true); T.hasCkpt = false; T.ckStep = 0; autoOff(); $('ckInfo').textContent = '本机存档：已清除'; refreshButtons(); log('已清除本机存档');
 }
 
 // ---------- 界面 ----------
@@ -430,11 +556,11 @@ async function main() {
   $('dataFile').addEventListener('change', onDataFile); $('btnCached').onclick = () => loadCachedData(false).catch(e => log('缓存读取失败：' + e.message));
   $('btnTrain').onclick = onTrain; $('btnResume').onclick = () => onResume(false); $('btnBench').onclick = onBench;
   $('btnStop').onclick = () => { T.stopRequested = true; T.running = false; autoOff(); refreshButtons(); log('正在停止：等 GPU 做完已排队的几步，然后存档…'); };
-  $('btnPlay').onclick = onPlay; $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => checkpoint(false); $('btnClear').onclick = onClear;
+  $('btnPlay').onclick = onPlay; $('btnRL').onclick = () => onRL(false); $('btnRLRef').onclick = onRLRef; $('btnRLStop').onclick = () => $('btnStop').onclick(); $('btnExport').onclick = onExport; $('impFile').addEventListener('change', onImport); $('btnSave').onclick = () => checkpoint(false); $('btnClear').onclick = onClear;
   showModelInfo(); drawChart();
   const ok = await initGPU();
   log('版本 ' + VERSION + ' · 手写 WebGPU 训练引擎 · 规则特征模型 · 平均权重验证' + (ok ? ' · GPU：' + (T.gpuInfo || '未知') : ''));
-  envInfo(); await probeCkpt(); refreshButtons(); checkLastRun();
+  envInfo(); await probeCkpt(); await rlProbe(); refreshButtons(); checkLastRun();
   window.__gio = { D, T, log };
   if (ok) await autoResumeIfNeeded();
 }
