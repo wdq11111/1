@@ -90,6 +90,9 @@ const GENES = [
   { k: 'ghostDecay', v: 0.5, lo: 0, hi: 2, int: 0, name: '拴绳：迷雾里的敌军每 tick 折几兵' },
   { k: 'leashAttr', v: 1, lo: 0, hi: 2, int: 0, name: '拴绳：来犯部队每走一步折几兵' },
   { kind: 'bool', k: 'leashLaunch', v: false, name: '拴绳：王城挡不住时主力不出门' },
+  // ---- 战术线程新增（默认关；seed6 打开）----
+  { k: 'mergeW', v: 0, lo: 0, hi: 0.5, int: 0, name: '进攻：路上偏向兵多的己方格（顺路合兵）' },
+  { k: 'expDirW', v: 0, lo: 0, hi: 3, int: 0, name: '扩张：偏向对方王城可能所在的方向' },
 
 ];
 const LABEL = { gather: '集结', expand: '扩张' };
