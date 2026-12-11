@@ -13,6 +13,7 @@
 (function (root) {
 'use strict';
 const GENE = root.GENE || require('./gbot.js');
+const OPT = { early: 0.47, z: 1.645 };   // 确认赛前半场得分率低于 0.47 就淘汰；晋级要求 95% 单侧下界 > 50%
 const KIDS = 16, SCR_CH = 6, SCR_HOF = 6, CF_CH = 80, CF_HOF = 24, ANCHOR = 50, HOF_MAX = 16, CF_MORE = 120, SEMI = 4, SEMI_N = 20;
 
 function wilsonLow(p, n, z) { if (!n) return 0; const z2 = z * z, c = p + z2 / (2 * n), r = z * Math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)); return (c - r) / (1 + z2 / n); }
@@ -28,7 +29,7 @@ async function anchor(genome, mapPick, runJobs, label) {
   return { vsOld: o / (2 * ANCHOR), vs59: c / (2 * ANCHOR), played: 2 * js.length };
 }
 function fresh(seed) {
-  const champ = { id: 1, genome: GENE.seed5(), sigma: {}, rate: 1.5 };
+  const champ = { id: 1, genome: GENE.seed6(), sigma: {}, rate: 1.5 };
   return { v: 1, seed: seed >>> 0, tries: 0, champ, hof: [{ id: 1, genome: champ.genome }], scale: 1, elo: 0, games: 0, secs: 0,
            hist: [{ id: 1, tries: 0, elo: 0, vsOld: null, vs59: null, cf: null, changes: [] }], log: [], fails: 0 };
 }
@@ -53,7 +54,7 @@ async function step(S, nMaps, runJobs, onNote) {
   for (let i = 0; i < KIDS; i++) {
     let base = S.champ;
     if (i < 2 && S.hof.length > 1) { const h = S.hof[(rnd() * S.hof.length) | 0]; base = GENE.cross(S.champ, { genome: h.genome }, rnd); }
-    kids.push(GENE.mutate(base, rnd, S.scale));
+    kids.push(GENE.mutate(base, rnd, S.scale, null));
   }
   // 2. 海选（所有挑战者用同一批地图和对手）
   const scrMaps = [], scrOpp = [], pool = others();
@@ -75,15 +76,24 @@ async function step(S, nMaps, runJobs, onNote) {
   const cj = []; const pool2 = others();
   for (let i = 0; i < CF_CH; i++) cj.push(Object.assign({ a: best.genome, b: S.champ.genome, ch: 1 }, mapPick()));
   for (let i = 0; i < CF_HOF; i++) cj.push(Object.assign({ a: best.genome, b: pool2[i % pool2.length], ch: 0 }, mapPick()));
-  const cr = await runJobs(cj, '确认赛'); played += 2 * cj.length;
-  let sCh = 0, sH = 0, nCh = CF_CH; cj.forEach((j, i) => { if (j.ch) sCh += cr[i].s; else sH += cr[i].s; });
-  const pH = sH / (2 * CF_HOF);
-  let pCh = sCh / (2 * nCh), low = wilsonLow(pCh, 2 * nCh, 1.2816);
+  let cr, early = false;
+  if (OPT.early) {
+    // 先打一半；明显不行（对冠军得分率 < 0.47）就直接淘汰，省下局数去试更多挑战者
+    const h = CF_CH / 2, first = cj.filter(j => j.ch).slice(0, h), rest = cj.filter(j => j.ch).slice(h), hofj = cj.filter(j => !j.ch);
+    const r1 = await runJobs(first, '确认赛（前半）'); played += 2 * first.length;
+    const p1 = r1.reduce((a, r) => a + r.s, 0) / (2 * first.length);
+    if (p1 < OPT.early) { early = true; cr = r1; cj.length = 0; first.forEach(j => cj.push(j)); }
+    else { const r2 = await runJobs(rest.concat(hofj), '确认赛（后半）'); played += 2 * (rest.length + hofj.length); cj.length = 0; first.concat(rest, hofj).forEach(j => cj.push(j)); cr = r1.concat(r2); }
+  } else { cr = await runJobs(cj, '确认赛'); played += 2 * cj.length; }
+  let sCh = 0, sH = 0, nCh = early ? CF_CH / 2 : CF_CH; cj.forEach((j, i) => { if (j.ch) sCh += cr[i].s; else sH += cr[i].s; });
+  const pH = early ? 0.5 : sH / (2 * CF_HOF);
+  const Z = OPT.z || 1.2816;
+  let pCh = sCh / (2 * nCh), low = wilsonLow(pCh, 2 * nCh, Z);
   // 差一点：小幅进步要更多局才看得出来，加赛 240 局再按 400 局一起判
-  if (low <= 0.5 && pCh > 0.52 && pH >= 0.5) {
+  if (!early && low <= 0.5 && pCh > 0.52 && pH >= 0.5) {
     const xj = []; for (let i = 0; i < CF_MORE; i++) xj.push(Object.assign({ a: best.genome, b: S.champ.genome }, mapPick()));
     const xr = await runJobs(xj, '加赛'); played += 2 * xj.length;
-    sCh += xr.reduce((a, r) => a + r.s, 0); nCh += CF_MORE; pCh = sCh / (2 * nCh); low = wilsonLow(pCh, 2 * nCh, 1.2816);
+    sCh += xr.reduce((a, r) => a + r.s, 0); nCh += CF_MORE; pCh = sCh / (2 * nCh); low = wilsonLow(pCh, 2 * nCh, Z);
   }
   S.tries++;
   const changes = GENE.diff(S.champ.genome, best.genome);
