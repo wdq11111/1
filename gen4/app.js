@@ -98,7 +98,7 @@ function render() {
       : '<li><div class="t">第 ' + l.tries + ' 代：冠军守住了</div><div class="m">最好的挑战者对冠军 ' + pct(l.pCh) + '，对名人堂 ' + pct(l.pH) + '</div></li>';
   }).join('') : '<li class="m">还没有记录</li>';
   // 基因
-  const d0 = GENE.seed5(), g = GENE.fill(S.champ.genome);
+  const d0 = GENE.seed6(), g = GENE.fill(S.champ.genome);
   $('genes').innerHTML = GENE.GENES.map(d => { const a = GENE.show(d, d0[d.k]), b = GENE.show(d, g[d.k]), chg = a !== b;
     return '<tr class="' + (chg ? 'chg' : '') + '"><td>' + d.name + '</td><td>' + (chg ? '<span class="was">' + a + ' →</span>' : '') + b + '</td></tr>'; }).join('');
   charts(); btn();

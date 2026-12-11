@@ -28,7 +28,7 @@ async function anchor(genome, mapPick, runJobs, label) {
   return { vsOld: o / (2 * ANCHOR), vs59: c / (2 * ANCHOR), played: 2 * js.length };
 }
 function fresh(seed) {
-  const champ = { id: 1, genome: GENE.seed5(), sigma: {}, rate: 1.5 };
+  const champ = { id: 1, genome: GENE.seed6(), sigma: {}, rate: 1.5 };
   return { v: 1, seed: seed >>> 0, tries: 0, champ, hof: [{ id: 1, genome: champ.genome }], scale: 1, elo: 0, games: 0, secs: 0,
            hist: [{ id: 1, tries: 0, elo: 0, vsOld: null, vs59: null, cf: null, changes: [] }], log: [], fails: 0 };
 }
