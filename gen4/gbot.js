@@ -60,6 +60,36 @@ const GENES = [
   { k: 'cityPace', v: 2, lo: 0, hi: 8, int: 0, name: '城市：绕路每步折算多少兵' },
   { kind: 'bool', k: 'timedDefend', v: false, name: '算账守家：按行动顺序与到达时间回援' },
   { k: 'defSlack', v: 1, lo: 0, hi: 4, int: 1, name: '算账守家：提前几 tick 出发' },
+  // ---- gen5 新增（默认关；seed5 打开）----
+  { kind: 'bool', k: 'guardOn', v: false, name: '远距离守家（更早发现来犯主力）' },
+  { k: 'guardRange', v: 16, lo: 6, hi: 40, int: 1, name: '远距离守家：看多远的敌军' },
+  { kind: 'bool', k: 'guardNoWait', v: false, name: '远距离守家：不拖到最后一刻' },
+  { kind: 'bool', k: 'guardPartial', v: false, name: '远距离守家：兵不够也先往回调' },
+  { kind: 'bool', k: 'leashOn', v: false, name: '拴绳：对方主力逼近时主力不远走' },
+  { k: 'leashRange', v: 18, lo: 4, hi: 40, int: 1, name: '拴绳：看多远的敌军' },
+  { k: 'leashMin', v: 8, lo: 3, hi: 40, int: 1, name: '拴绳：至少几兵算主力' },
+  { k: 'leashSlack', v: 1, lo: -3, hi: 8, int: 1, name: '拴绳：回家留几 tick 余量' },
+  { k: 'leashRace', v: 1, lo: 0, hi: 6, int: 1, name: '拴绳：抢攻王城要早到几 tick' },
+  { k: 'leashEdge', v: 2, lo: -5, hi: 20, int: 1, name: '拴绳：迎击要多出几兵' },
+  { kind: 'bool', k: 'inferPrior', v: false, name: '推测王城：用真实地图的距离分布' },
+  { k: 'inferPW', v: 3, lo: 0, hi: 10, int: 0, name: '推测王城：距离分布的权重' },
+  { kind: 'bool', k: 'inferModel', v: false, name: '推测王城：概率模型 + 按路程挑' },
+  { k: 'inferNear', v: 0.16, lo: -1, hi: 1, int: 0, name: '推测王城：附近敌方格的权重' },
+  { k: 'inferSpread', v: 0.26, lo: -1, hi: 1, int: 0, name: '推测王城：离最远敌方格的权重' },
+  { kind: 'bool', k: 'inferSweep', v: true, name: '推测王城：按一路能看到多少挑' },
+  { k: 'inferTravel', v: 0.5, lo: 0, hi: 3, int: 0, name: '推测王城：路程的折扣' },
+  { k: 'inferKeep', v: 8, lo: 1, hi: 30, int: 1, name: '推测王城：几 tick 重新推测' },
+  { kind: 'bool', k: 'probeOn', v: false, name: '探路：集结时用小股兵往推测王城方向伸' },
+  { k: 'probeEvery', v: 3, lo: 1, hi: 10, int: 1, name: '探路：每几 tick 伸一格' },
+  { k: 'probeMin', v: 2, lo: 2, hi: 10, int: 1, name: '探路：小股兵至少几兵' },
+  { k: 'probeMax', v: 12, lo: 3, hi: 40, int: 1, name: '探路：小股兵最多几兵' },
+  { kind: 'bool', k: 'fwdRoot', v: false, name: '前线集结：知道王城后在离它最近处合兵' },
+  { k: 'fwdMin', v: 4, lo: 0, hi: 15, int: 1, name: '前线集结：至少比王城近几步' },
+  { kind: 'bool', k: 'leashMem', v: false, name: '拴绳：跟踪钻进迷雾的敌军' },
+  { k: 'ghostTTL', v: 12, lo: 2, hi: 40, int: 1, name: '拴绳：迷雾里的敌军记几 tick' },
+  { k: 'ghostDecay', v: 0.5, lo: 0, hi: 2, int: 0, name: '拴绳：迷雾里的敌军每 tick 折几兵' },
+  { k: 'leashAttr', v: 1, lo: 0, hi: 2, int: 0, name: '拴绳：来犯部队每走一步折几兵' },
+  { kind: 'bool', k: 'leashLaunch', v: false, name: '拴绳：王城挡不住时主力不出门' },
 
 ];
 const LABEL = { gather: '集结', expand: '扩张' };
@@ -267,6 +297,8 @@ function seed4() {
     cityROI: true,
   });
 }
-const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4 };
+// gen5 新存档：在 seed4 上打开概率版王城推测（本地 800 局：对 seed4 53%，对第 59 代 65%）
+function seed5() { return Object.assign(seed4(), { inferModel: true, inferSweep: false }); }
+const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5 };
 if (typeof module !== 'undefined' && module.exports) module.exports = GENE; else root.GENE = GENE;
 })(typeof self !== 'undefined' ? self : this);
