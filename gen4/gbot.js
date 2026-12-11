@@ -90,6 +90,9 @@ const GENES = [
   { k: 'ghostDecay', v: 0.5, lo: 0, hi: 2, int: 0, name: '拴绳：迷雾里的敌军每 tick 折几兵' },
   { k: 'leashAttr', v: 1, lo: 0, hi: 2, int: 0, name: '拴绳：来犯部队每走一步折几兵' },
   { kind: 'bool', k: 'leashLaunch', v: false, name: '拴绳：王城挡不住时主力不出门' },
+  // ---- 战术线程新增（默认关；seed6 打开）----
+  { k: 'mergeW', v: 0, lo: 0, hi: 0.5, int: 0, name: '进攻：路上偏向兵多的己方格（顺路合兵）' },
+  { k: 'expDirW', v: 0, lo: 0, hi: 3, int: 0, name: '扩张：偏向对方王城可能所在的方向' },
 
 ];
 const LABEL = { gather: '集结', expand: '扩张' };
@@ -299,6 +302,9 @@ function seed4() {
 }
 // gen5 新存档：在 seed4 上打开概率版王城推测（本地 800 局：对 seed4 53%，对第 59 代 65%）
 function seed5() { return Object.assign(seed4(), { inferModel: true, inferSweep: false }); }
-const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5 };
+// gen6 新存档：离线 180 万局进化的冠军（留出 400 张地图换边 1200 局：对 seed5 66.4%）
+const SEED6 = {"openWait": 22, "expandUntil": 50, "gatherTicks": 21, "attackMin": 30, "attackPlus": 6, "cityRange": 7, "cityMargin": 5, "defendRange": 5, "defendMargin": -1, "defendHold": 7, "keepHome": 1, "expArmyW": 0.5, "expFreeW": 0.51, "expDistW": 0.23, "gatherDistW": 0.2, "cycleEvery": 50, "cycleLen": 6, "interceptMin": 1, "defendOn": true, "interceptOn": true, "cycleOn": false, "cityInExpand": false, "halfAtHome": true, "chaseBig": false, "idleOrder": ["gather", "expand"], "chainGather": true, "gatherLam": 0.5, "smartDefend": true, "defBuffer": 2, "memThreat": true, "inferGen": true, "inferEW": 2.27, "inferMW": 0.54, "minGenDist": 14, "tacticalOn": false, "tacticalDepth": 3, "tacticalRisk": 0.77, "tacticalDetour": 1, "beliefOn": false, "beliefTicks": 3, "beliefMin": 9, "beliefWeight": 0.77, "cityROI": true, "cityPayback": 125, "cityPace": 2, "timedDefend": true, "defSlack": 1, "guardOn": true, "guardRange": 16, "guardNoWait": false, "guardPartial": true, "leashOn": false, "leashRange": 20, "leashMin": 8, "leashSlack": 2, "leashRace": 2, "leashEdge": 4, "inferPrior": false, "inferPW": 3.76, "inferModel": true, "inferNear": 0.16, "inferSpread": 0.21, "inferSweep": true, "inferTravel": 0.38, "inferKeep": 8, "probeOn": false, "probeEvery": 4, "probeMin": 2, "probeMax": 14, "fwdRoot": false, "fwdMin": 3, "leashMem": true, "ghostTTL": 12, "ghostDecay": 0.48, "leashAttr": 1, "leashLaunch": false};
+function seed6() { return fill(SEED6); }
+const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5, seed6 };
 if (typeof module !== 'undefined' && module.exports) module.exports = GENE; else root.GENE = GENE;
 })(typeof self !== 'undefined' ? self : this);
