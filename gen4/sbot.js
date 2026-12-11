@@ -424,12 +424,19 @@ function create(genome) {
       function stepDown(s, dist, kind) {
         let best = -1, bp = -Infinity; const ds = dist[s] - 1;
         for (let d = 0; d < 4; d++) { const v = nb[4 * s + d]; if (v < 0 || dist[v] < 0 || dist[v] !== ds) continue;
-          const pv = kind === 1 ? mine[v] : kind === 2 ? arm[v] : (mine[v] ? 2 : 0) + (en[v] ? -ea[v] * 0.01 : 0);
+          const pv = kind === 1 ? mine[v] : kind === 2 ? arm[v] : (mine[v] ? 2 + o.mergeW * arm[v] : 0) + (en[v] ? -ea[v] * 0.01 : 0);
           if (pv > bp) { bp = pv; best = d; } }
         return best;
       }
       // ---- 扩张一步 ----
       const cityIE = o.cityInExpand, eAW = o.expArmyW, eFW = o.expFreeW, eDW = o.expDistW;
+      // 先验质量重心：对方王城更可能在哪一侧（每局只算一次）
+      function dirCenter() {
+        if (st.dirC) return st.dirC;
+        priorAt(0); let sr = 0, sc2 = 0, tw = 0;
+        for (let i = 0; i < n; i++) { if (obst[i]) continue; const w = Math.exp(priorLog[i] + 8); const r = (i / W) | 0; sr += w * r; sc2 += w * (i - r * W); tw += w; }
+        return st.dirC = [sr / tw, sc2 / tw];
+      }
       function expandMove(minArmy) {
         let bs = -1, bd = -1, score = -Infinity; const mA = Math.max(2, minArmy);
         const owned = view && view.owned, count = owned ? view.ownedCount : n;
@@ -438,7 +445,9 @@ function create(genome) {
             if (cityIE && own[v] === EMPTY && cm[v] && vis[v]) { if (us - 1 > arm[v] + o.cityMargin) { const sc = 100 + arm[s]; if (sc > score) { score = sc; bs = s; bd = d; } } continue; }
             if (!nf[v]) continue;
             let free = 0; const b = 4 * v; for (let e = 0; e < 4; e++) { const w = nb[b + e]; if (w >= 0 && nf[w]) free++; }
-            const sc = us * eAW + free * eFW + (DA[v] >= 0 ? DA[v] * eDW : 0) + rng() * 0.05; if (sc > score) { score = sc; bs = s; bd = d; } }
+            let sc = us * eAW + free * eFW + (DA[v] >= 0 ? DA[v] * eDW : 0) + rng() * 0.05;
+            if (o.expDirW) { const c = dirCenter(); const r = (v / W) | 0; sc -= o.expDirW * (Math.abs(r - c[0]) + Math.abs(v - r * W - c[1])); }
+            if (sc > score) { score = sc; bs = s; bd = d; } }
         }
         if (bs >= 0) return encD(W, bs, bd, false);
         if (!view || expandGame !== g || expandOwner !== p || expandKey !== view.ownVersion || expandFree !== view.freeVersion) {

@@ -90,6 +90,9 @@ const GENES = [
   { k: 'ghostDecay', v: 0.5, lo: 0, hi: 2, int: 0, name: '拴绳：迷雾里的敌军每 tick 折几兵' },
   { k: 'leashAttr', v: 1, lo: 0, hi: 2, int: 0, name: '拴绳：来犯部队每走一步折几兵' },
   { kind: 'bool', k: 'leashLaunch', v: false, name: '拴绳：王城挡不住时主力不出门' },
+  // ---- 战术线程新增（默认关；seed6 打开）----
+  { k: 'mergeW', v: 0, lo: 0, hi: 0.5, int: 0, name: '进攻：路上偏向兵多的己方格（顺路合兵）' },
+  { k: 'expDirW', v: 0, lo: 0, hi: 3, int: 0, name: '扩张：偏向对方王城可能所在的方向' },
 
 ];
 const LABEL = { gather: '集结', expand: '扩张' };
@@ -299,6 +302,8 @@ function seed4() {
 }
 // gen5 新存档：在 seed4 上打开概率版王城推测（本地 800 局：对 seed4 53%，对第 59 代 65%）
 function seed5() { return Object.assign(seed4(), { inferModel: true, inferSweep: false }); }
-const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5 };
+// 战术线程：seed5 + 扩张偏向对方王城可能所在的方向 + 路上顺手合兵
+function seed6() { return Object.assign(seed5(), { expDirW: 1, mergeW: 0.05 }); }
+const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5, seed6 };
 if (typeof module !== 'undefined' && module.exports) module.exports = GENE; else root.GENE = GENE;
 })(typeof self !== 'undefined' ? self : this);
