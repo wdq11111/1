@@ -299,6 +299,8 @@ function seed4() {
 }
 // gen5 新存档：在 seed4 上打开概率版王城推测（本地 800 局：对 seed4 53%，对第 59 代 65%）
 function seed5() { return Object.assign(seed4(), { inferModel: true, inferSweep: false }); }
-const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5 };
+// v4.3.0 新存档：seed5 + 本地无头进化 261 次尝试得到的 15 代冠军微调（独立 1200 局：对 seed5 54.6 成，对原 bot 75.9 比 74.5，对第 59 代 67.2 比 64.4）
+function seed6() { return Object.assign(seed5(), {"expFreeW": 0.44, "expDistW": 0.46, "defBuffer": 0, "memThreat": true, "beliefTicks": 2, "cityPace": 2.51, "inferSweep": true}); }
+const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4, seed5, seed6 };
 if (typeof module !== 'undefined' && module.exports) module.exports = GENE; else root.GENE = GENE;
 })(typeof self !== 'undefined' ? self : this);
