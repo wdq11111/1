@@ -18,6 +18,8 @@ function adj(W, H) {
 }
 const encD = (W, s, d, half) => { const r = (s / W) | 0, c = s - r * W; return (r * P + c) * 8 + d * 2 + (half ? 1 : 0); };
 
+// 直线距离 15,16,…,35 的王城对数（maps.json 2000 张图）
+const GEN_HIST = [349, 304, 236, 219, 208, 156, 136, 100, 81, 60, 38, 38, 27, 17, 13, 7, 5, 2, 2, 1, 1];
 function create(genome) {
   const o = GENE.fill(genome);
   const idleG = o.idleOrder[0] === 'gather';
@@ -65,6 +67,8 @@ function create(genome) {
       par[s] = best; pv[s] = (arm[s] > 1 ? arm[s] - 1 : 0) + (best >= 0 ? pv[best] : 0); }
   }
   const inferDist = new Int16Array(NT), inferCells = new Int16Array(NT);
+  const priorLog = new Float64Array(NT); let priorGame = null, priorGen = -1;
+  const post = new Float64Array(NT), pre = new Int32Array((P + 1) * (P + 1) + 1);
   let inferRevision = 0, lastInferRevision = -1, inferSources = 0;
   let inferHome = null, inferHomeKey = 0, inferCellCount = 0;
 
@@ -201,6 +205,36 @@ function create(genome) {
     }
   }
 
+  // 来犯主力：看得见的大部队 + 刚钻进迷雾的“幽灵”（假设它一直朝我王城走）
+  const thrC = new Int16Array(16), thrA = new Int32Array(16), thrD = new Int16Array(16), thrV = new Uint8Array(16);
+  let thrN = 0;
+  function scanThreats(st, T, vis, eGen, DA) {
+    if (!st.gh) { st.gh = []; st.prevBig = []; }
+    const W = curW, cur = [];
+    for (let i = 0; i < curN; i++) if (vis[i] && en[i] && i !== eGen && ea[i] >= o.leashMin) cur.push(i);
+    const md = (a, b) => { const ra = (a / W) | 0, rb = (b / W) | 0; return Math.abs(ra - rb) + Math.abs(a - ra * W - (b - rb * W)); };
+    if (o.leashMem) {
+      // 上一 tick 看得见、这一 tick 附近没有同样大的部队 → 钻进迷雾了
+      for (const pb of st.prevBig) {
+        let found = false;
+        for (const c of cur) if (md(c, pb.c) <= 1 && ea[c] >= pb.a - 3) { found = true; break; }
+        if (found) continue;
+        let fogNear = false;
+        for (let d = 0; d < 4; d++) { const v = nb[4 * pb.c + d]; if (v >= 0 && !vis[v] && !blk[v]) fogNear = true; }
+        if (fogNear && st.gh.length < 6) st.gh.push({ c: pb.c, a: pb.a, t: T - 1 });
+      }
+      st.gh = st.gh.filter(h => {
+        if (T - h.t > o.ghostTTL) return false;
+        for (const c of cur) if (ea[c] >= h.a - 4 && md(c, h.c) <= T - h.t + 1) return false;
+        return true;
+      });
+    }
+    st.prevBig = cur.map(c => ({ c, a: ea[c] }));
+    for (const c of cur) { const d = DA[c]; if (d < 1 || d > o.leashRange || thrN >= 16) continue; thrC[thrN] = c; thrA[thrN] = ea[c]; thrD[thrN] = d; thrV[thrN++] = 1; }
+    for (const h of st.gh) { const d0 = DA[h.c]; if (d0 < 1 || thrN >= 16) continue; const d = Math.max(1, d0 - (T - h.t)); if (d > o.leashRange) continue;
+      thrC[thrN] = h.c; thrA[thrN] = Math.max(0, h.a - (T - h.t) * o.ghostDecay); thrD[thrN] = d; thrV[thrN++] = 0; }
+  }
+  let curW = 0, curN = 0;
   function cityValue(distance, defendingArmy, turn, city) {
     // One soldier every two ticks. Transit and the opportunity cost of
     // diverting the stack count toward the wait for net income.
@@ -214,7 +248,7 @@ function create(genome) {
     newState() { return { phase: 'open', phaseAt: 0, root: -1, target: -1, tKind: '', tAt: 0, cityT: -1, lastStack: -1, prevStack: -1, osc: 0, bad: null, aKey: -1, tKey: -1, tTgt: -2, chain: -1, chainRoot: -1, seen: null, enemySeen: null, contact: -1, contactArmy: 0, contactTurn: -1, heading: -1 }; },
     act(st, g, p, mem, rng) {
       const W = g.W, n = g.n, own = g.owner, arm = g.army, T = g.turn, op = 1 - p, mount = g.mount, obst = g.obst, cm = g.cityMask;
-      nb = adj(W, g.H);
+      nb = adj(W, g.H); curW = W; curN = n;
       const vis = mem.vis || (GIO.computeVis(g, p, vis0), vis0);   // 对局循环已经算好视野就直接用
       const myGen = g.generals[p]; if (myGen < 0) return -1;
       const meo = mem.eOwn, mea = mem.eArmy, mmo = mem.mount, mci = mem.city;
@@ -279,6 +313,8 @@ function create(genome) {
         bfs1(n, myGen, pm, st.dA || (st.dA = new Int16Array(NT)), 0); st.aKey = hA; st.aN = n;
       }
       const DA = st.dA;
+      thrN = 0;
+      if (o.leashOn) scanThreats(st, T, vis, eGen, DA);
       let threat = 0, threatCell = -1;
       // ---- 2a. 算账守家 ----
       if (o.smartDefend && o.timedDefend && (!view || view.enemyCount)) {
@@ -286,7 +322,7 @@ function create(genome) {
         const count = view ? view.enemyCount : n;
         for (let j = 0; j < count; j++) {
           const i = view ? view.enemyCells[j] : j, d = DA[i];
-          if (d < 1 || d > o.defendRange + 2 || (!view && (!vis[i] || !en[i])) || i === eGen || arm[i] <= 2) continue;
+          if (d < 1 || d > (o.guardOn ? o.guardRange : o.defendRange + 2) || (!view && (!vis[i] || !en[i])) || i === eGen || arm[i] <= 2) continue;
           const needed = arm[i] - d + o.defBuffer - (arm[myGen] + ((d - 1) >> 1));
           const rate = needed / d;
           if (rate > urgency || (rate === urgency && i < threatCell)) {
@@ -307,9 +343,17 @@ function create(genome) {
             for (let k = 1; k < treeLen; k++) {
               const c = ord[k], d = dG[c];
               if (d > deadline || arm[c] < 2 || pv[c] < threat) continue;
-              if (d + o.defSlack < deadline) wait = true;
+              if (d + o.defSlack < deadline && !(o.guardOn && o.guardNoWait)) wait = true;
               const value = pv[c] - d * 2 + (c === st.chain && st.chainRoot === myGen ? 1 : 0);
               if (value > best) { reply = c; best = value; }
+            }
+            if (reply < 0 && o.guardOn && o.guardPartial) {
+              for (let k = 1; k < treeLen; k++) {
+                const c = ord[k], d = dG[c];
+                if (d > deadline || arm[c] < 2) continue;
+                const value = pv[c] - d * 2 + (c === st.chain && st.chainRoot === myGen ? 1 : 0);
+                if (pv[c] >= 2 && value > best) { reply = c; best = value; }
+              }
             }
             if (reply >= 0 && !wait) {
               const next = par[reply];
@@ -468,6 +512,65 @@ function create(genome) {
         }
         return d < 0 ? -1 : encD(W, stack, d, half);
       }
+      // 拴绳：对方主力在逼近王城、王城自己挡不住时，主力不再往外走——能吃掉来犯主力就迎上去，否则回家
+      // 返回 -2 = 不干预
+      function leash(stack, tgt, planned) {
+        const gA = arm[myGen];
+        let dz = -1, dzD = 0, worst = 0, dzA = 0, dzVis = false;
+        for (let k = 0; k < thrN; k++) {
+          const d = thrD[k], a = thrA[k];
+          const excess = a - d * o.leashAttr - (gA + (d >> 1));
+          if (excess > worst) { worst = excess; dz = thrC[k]; dzD = d; dzA = a; dzVis = thrV[k] === 1; }
+        }
+        if (dz < 0) return -2;
+        const sA = arm[stack];
+        // 抢先：目标就是对方王城、我先到且兵够，就继续冲
+        if (tgt === eGen && st.tTgt === tgt && dT[stack] > 0) {
+          const k = dT[stack], egA = vis[eGen] ? arm[eGen] : Math.max(mea[eGen], 10 + (T >> 2));
+          if (k + o.leashRace < dzD && sA - k > egA + (k >> 1) + 1) return -2;
+        }
+        // 迎击：主力比来犯主力大，而且离得不远
+        if (dzVis && sA - 1 > dzA + o.leashEdge) {
+          for (let i = 0; i < n; i++) pm[i] = !blk[i] && !(ck[i] && !mine[i] && !en[i]) ? 1 : 0;
+          pm[dz] = 1; pm[stack] = 1;
+          bfs1(n, dz, pm, dC, 0);
+          if (dC[stack] > 0 && dC[stack] <= dzD + o.leashSlack) {
+            const k = stepDown(stack, dC, 3);
+            if (k >= 0) { st.lastStack = nb[4 * stack + k]; st.prevStack = stack; return encD(W, stack, k, false); }
+          }
+        }
+        // 来得及就继续，不然往家走（主力就在王城：不出门，把别处的兵往家合）
+        if (DA[stack] + 1 < dzD - o.leashSlack) return -2;
+        if (stack === myGen) { const g2 = gatherMove(myGen); return g2 >= 0 ? g2 : planned; }
+        const k = stepDown(stack, DA, 1);
+        if (k >= 0) { st.lastStack = nb[4 * stack + k]; st.prevStack = stack; return encD(W, stack, k, false); }
+        return -2;
+      }
+      // 探路：集结期间，偶尔用一小股兵朝推测的王城方向多走一格，扩大视野
+      function probe(tgt) {
+        for (let i = 0; i < n; i++) pm[i] = !blk[i] && !(ck[i] && !mine[i]) ? 1 : 0;
+        pm[tgt] = 1; bfs1(n, tgt, pm, dC, 0);
+        let bs = -1, bd = 1e9;
+        const owned = view && view.owned, cnt = owned ? view.ownedCount : n;
+        for (let j = 0; j < cnt; j++) { const c = owned ? owned[j] : j; if (!mine[c] || c === myGen || arm[c] < o.probeMin || arm[c] > o.probeMax || dC[c] <= 0) continue;
+          const ds = dC[c] - 1; let ok = false;
+          for (let d = 0; d < 4; d++) { const v = nb[4 * c + d]; if (v >= 0 && dC[v] === ds && !mine[v] && (!vis[v] || arm[v] < arm[c] - 1)) ok = true; }
+          if (ok && dC[c] < bd) { bd = dC[c]; bs = c; } }
+        if (bs < 0) return -1;
+        let best = -1, bp = -1e9; const ds = dC[bs] - 1;
+        for (let d = 0; d < 4; d++) { const v = nb[4 * bs + d]; if (v < 0 || dC[v] !== ds || mine[v]) continue; const pv = (vis[v] ? -arm[v] : 0) + (en[v] ? 0.5 : 0); if (pv > bp) { bp = pv; best = d; } }
+        return best >= 0 ? encD(W, bs, best, false) : -1;
+      }
+      // 前线集结点：知道对方王城时，在离它最近的己方格合兵，不再每次退回自己王城
+      function fwdRoot() {
+        if (!o.fwdRoot || eGen < 0) return myGen;
+        for (let i = 0; i < n; i++) pm[i] = !blk[i] && !(ck[i] && !mine[i] && !en[i]) ? 1 : 0;
+        pm[eGen] = 1; bfs1(n, eGen, pm, dC, 0);
+        let best = -1;
+        for (let i = 0; i < n; i++) if (mine[i] && dC[i] > 0 && (best < 0 || dC[i] < dC[best] || (dC[i] === dC[best] && arm[i] > arm[best]))) best = i;
+        if (best < 0 || DA[eGen] < 0 || dC[best] + o.fwdMin > DA[eGen]) return myGen;
+        return best;
+      }
       // ---- 3. 阶段 ----
       if (st.phase === 'open') { if (T < o.openWait) return -1; st.phase = 'expand'; st.phaseAt = T; }
       if (st.phase === 'expand') {
@@ -483,7 +586,7 @@ function create(genome) {
       else {
         const t0 = st.target;
         const keep = t0 >= 0 && bad[t0] <= T && !mine[t0] && (st.tKind === 'enemy' ? en[t0] === 1 : st.tKind === 'infer' ? !seen[t0] : !vis[t0]);
-        if (keep && !(st.tKind === 'infer' && T - st.tAt > 20)) target = t0;
+        if (keep && !(st.tKind === 'infer' && T - st.tAt > (o.inferModel ? o.inferKeep : 20))) target = t0;
         else if (o.inferGen && inferTarget() >= 0) { target = st.target; }
         else {
           let bestE = -1;
@@ -495,6 +598,64 @@ function create(genome) {
         }
         targetArmy = target >= 0 && st.tKind === 'enemy' ? ea[target] : 0;
         if (st.tKind === 'infer') targetArmy = 0;
+      }
+      // 先验：真实 1v1 地图里两个王城的直线距离分布（2000 张图统计，最少 15 格，越近越常见）
+      function priorAt(i) {
+        if (priorGame !== g || priorGen !== myGen) {
+          priorGame = g; priorGen = myGen;
+          const gr = (myGen / W) | 0, gc = myGen - gr * W;
+          const cnt = new Float64Array(64);
+          for (let k = 0; k < n; k++) if (!obst[k]) { const r = (k / W) | 0; cnt[Math.min(63, Math.abs(r - gr) + Math.abs(k - r * W - gc))]++; }
+          for (let k = 0; k < n; k++) {
+            const r = (k / W) | 0, md = Math.min(63, Math.abs(r - gr) + Math.abs(k - r * W - gc));
+            const h = md < 15 ? 0.02 : (GEN_HIST[md - 15] || 0.5) + 0.5;
+            priorLog[k] = Math.log(h / Math.max(1, cnt[md]));
+          }
+        }
+        return priorLog[i];
+      }
+      // 概率版推测：用 1 万个对局快照拟合的打分（距离先验、离已知敌方格多远、附近敌方格多少、离最远敌方格多远），
+      // 再挑“单位路程能看到最多概率”的格子去（主力走过的地方 3×3 都会被看到）
+      function inferModel() {
+        let mxA = -1e9, mnA = 1e9, mxB = -1e9, mnB = 1e9, ne = 0;
+        for (let i = 0; i < n; i++) if (en[i]) { const r = (i / W) | 0, c = i - r * W; ne++;
+          if (r + c > mxA) mxA = r + c; if (r + c < mnA) mnA = r + c; if (r - c > mxB) mxB = r - c; if (r - c < mnB) mnB = r - c; }
+        // 敌方格的二维前缀和（数附近 9×9 方块里的敌方格）
+        const Hh = g.H; let zmax = -Infinity, nc = 0;
+        for (let i = 0; i <= n; i++) pre[i] = 0;
+        for (let r = 0; r < Hh; r++) { let row = 0; for (let c = 0; c < W; c++) { row += en[r * W + c]; pre[(r + 1) * (W + 1) + c + 1] = pre[r * (W + 1) + c + 1] + row; } }
+        const box = (r0, c0, r1, c1) => { r0 = Math.max(0, r0); c0 = Math.max(0, c0); r1 = Math.min(Hh - 1, r1); c1 = Math.min(W - 1, c1);
+          return pre[(r1 + 1) * (W + 1) + c1 + 1] - pre[r0 * (W + 1) + c1 + 1] - pre[(r1 + 1) * (W + 1) + c0] + pre[r0 * (W + 1) + c0]; };
+        post.fill(0, 0, n);
+        for (let k = 0; k < inferCellCount; k++) {
+          const i = inferCells[k]; post[i] = -Infinity;
+          if (seen[i] || bad[i] > T) continue;
+          const r = (i / W) | 0, c = i - r * W, d = inferDist[i];
+          let z = o.inferPW * 0.19 * priorAt(i);
+          if (ne) {
+            const maxd = Math.max(mxA - (r + c), (r + c) - mnA, mxB - (r - c), (r - c) - mnB);
+            z += o.inferEW * -0.165 * (d >= 0 ? d : 60) + o.inferNear * box(r - 3, c - 3, r + 3, c + 3) + o.inferSpread * maxd;
+          }
+          post[i] = z; if (z > zmax) zmax = z; nc++;
+        }
+        if (!nc) return -1;
+        let tot = 0;
+        for (let k = 0; k < inferCellCount; k++) { const i = inferCells[k]; const v = post[i] === -Infinity ? 0 : Math.exp(post[i] - zmax); post[i] = v; tot += v; }
+        // 主力位置：从那里量路程
+        const from = st.phase === 'attack' && st.lastStack >= 0 && mine[st.lastStack] ? st.lastStack : big >= 0 ? big : myGen;
+        for (let i = 0; i < n; i++) pm[i] = !blk[i] && !(ck[i] && !mine[i]) ? 1 : 0;
+        bfs1(n, from, pm, dC, 0);
+        let best = -1, bs = -Infinity;
+        for (let k = 0; k < inferCellCount; k++) {
+          const i = inferCells[k]; if (post[i] <= 0 || dC[i] < 0) continue;
+          let mass = 0; const r = (i / W) | 0, c = i - r * W;
+          if (o.inferSweep) { for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) { const rr = r + dr, cc = c + dc; if (rr >= 0 && rr < Hh && cc >= 0 && cc < W) mass += post[rr * W + cc] > 0 ? post[rr * W + cc] : 0; } }
+          else mass = post[i];
+          const v = Math.log(mass / tot) - o.inferTravel * Math.log(dC[i] + 4);
+          if (v > bs) { bs = v; best = i; }
+        }
+        if (best >= 0) { st.target = best; st.tKind = 'infer'; st.tAt = T; }
+        return best;
       }
       function inferTarget() {
         if (inferHome !== DA || inferHomeKey !== hA) {
@@ -516,13 +677,15 @@ function create(genome) {
           inferSources = ns;
           lastInferRevision = inferRevision;
         }
+        if (o.inferModel) return inferModel();
         const ew = o.inferEW, mw = o.inferMW;
         let best = -1, bs = -Infinity;
         for (let k = 0; k < inferCellCount; k++) {
           const i = inferCells[k];
           if (seen[i] || bad[i] > T) continue;
           const d = inferDist[i];
-          const sc = (inferSources ? (d >= 0 ? -ew * d : -ew * 60) : 0) + mw * DA[i];
+          let sc = (inferSources ? (d >= 0 ? -ew * d : -ew * 60) : 0) + mw * DA[i];
+          if (o.inferPrior) sc += o.inferPW * priorAt(i);
           if (sc > bs) { bs = sc; best = i; }
         }
         if (best >= 0) { st.target = best; st.tKind = 'infer'; st.tAt = T; }
@@ -533,12 +696,22 @@ function create(genome) {
         const rootCell = st.root >= 0 && own[st.root] === p ? st.root : myGen;
         const need = Math.max(o.attackMin, targetArmy + o.attackPlus);
         const ready = arm[rootCell] >= need || (T - st.phaseAt >= o.gatherTicks && arm[rootCell] >= o.attackMin);
-        if (!ready) return idle(rootCell);
+        if (!ready) {
+          if (o.probeOn && eGen < 0 && target >= 0 && st.tKind !== 'enemy' && (T % o.probeEvery) === 0) { const a = probe(target); if (a >= 0) return a; }
+          return idle(rootCell);
+        }
+        if (o.leashOn && o.leashLaunch && rootCell === myGen && thrN) {
+          // 主力一走王城就挡不住：先别出门，继续往家合兵
+          let hold = false;
+          for (let k = 0; k < thrN; k++) { const d = thrD[k];
+            if (thrA[k] - d * o.leashAttr - (1 + (d >> 1)) > 0 && thrA[k] - d * o.leashAttr - (arm[myGen] + (d >> 1)) <= 0) hold = true; }
+          if (hold) return idle(rootCell);
+        }
         st.phase = 'attack'; st.phaseAt = T; st.lastStack = rootCell;
       }
       if (st.phase === 'attack') {
         let stack = st.lastStack >= 0 && own[st.lastStack] === p && usable(st.lastStack) > 1 ? st.lastStack : big;
-        if (stack < 0 || usable(stack) <= 2) { st.phase = 'gather'; st.phaseAt = T; st.root = myGen; const a = gatherMove(myGen); return a >= 0 ? a : expandMove(2); }
+        if (stack < 0 || usable(stack) <= 2) { st.phase = 'gather'; st.phaseAt = T; st.root = fwdRoot(); const a = gatherMove(st.root); return a >= 0 ? a : expandMove(2); }
         let tgt = target;
         if (st.cityT >= 0 && !(bad[st.cityT] <= T && vis[st.cityT] && own[st.cityT] === EMPTY && arm[stack] > arm[st.cityT] + 1)) st.cityT = -1;
         if (st.cityT < 0 && threatCell < 0 && o.cityRange > 0) {
@@ -569,6 +742,10 @@ function create(genome) {
         if (st.cityT >= 0) tgt = st.cityT;
         if (tgt < 0) { st.phase = 'gather'; st.phaseAt = T; st.root = myGen; return expandMove(2); }
         const a = attackMove(stack, tgt);
+        if (o.leashOn) {
+          const lr = leash(stack, tgt, a);
+          if (lr !== -2) return lr;
+        }
         if (a >= 0) {
           const t2 = (a / 8) | 0, dir = (a & 7) >> 1, e = (((t2 / P) | 0) + GIO.DR[dir]) * W + (t2 % P) + GIO.DC[dir];
           if (e === st.prevStack) { if (++st.osc >= 3) { ban(tgt, 120); st.osc = 0; } } else st.osc = 0;
