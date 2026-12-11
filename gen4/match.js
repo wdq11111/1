@@ -18,39 +18,163 @@ function mapRec(m, sym) {
 }
 function rng32(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 // 'old' = 原来的规则 bot；{ gen3: 基因 } = gen3 的 bot（比如你的第 59 代冠军）；其他基因组 = gen4 的 bot
-function score(g) { const sc = [0, 0]; for (let i = 0; i < g.n; i++) { const o = g.owner[i]; if (o === 0 || o === 1) sc[o] += g.army[i] + 1; } return sc; }
-// 记忆 + 视野：视野每个玩家每 tick 只算一次，bot 直接拿去用（和 sim.js 的 updateMemF 结果一样）
-function newMem(n) { const m = GIO.newMem(n); m.vis = new Uint8Array(n); return m; }
-function memUpdate(g, p, mem) {
-  const vis = mem.vis; GIO.computeVis(g, p, vis); const own = g.owner, arm = g.army;
-  for (let i = 0; i < g.n; i++) if (vis[i]) {
-    if (g.mount[i]) mem.mount[i] = 1; if (g.cityMask[i]) mem.city[i] = 1;
-    const o = own[i]; if (o >= 0 && o !== p) { mem.eOwn[i] = 1; mem.eArmy[i] = arm[i]; } else { mem.eOwn[i] = 0; mem.eArmy[i] = 0; }
+// Each snapshot is taken after both moves and growth. Fleeting visibility during
+// the alternating moves does not populate either player's memory.
+class MatchView {
+  constructor(n) {
+    this.mem = GIO.newMem(n);
+    this.vis = this.mem.vis = new Uint8Array(n);
+    this.mem.view = this;
+    this.coverage = new Uint8Array(n);
+    this.changed = new Uint16Array(n);
+    this.mark = new Int32Array(n);
+    this.owned = new Uint16Array(n);
+    this.ownedCount = this.count = this.ownVersion = this.epoch = this.freeVersion = 0;
+    this.enemyCells = new Uint16Array(n);
+    this.enemyIndex = new Uint16Array(n);
+    this.enemyCount = 0;
+    this.turn = -1;
   }
-  for (let k = 0; k < g.generals.length; k++) if (k !== p) { const gi = g.generals[k]; if (gi >= 0 && vis[gi]) mem.eGen = gi; }
+  touch(i) {
+    if (this.mark[i] === this.epoch) return;
+    this.mark[i] = this.epoch;
+    this.changed[this.count++] = i;
+  }
+  transfer(g, cell, delta) {
+    const owned = this.owned;
+    let k = 0;
+    while (k < this.ownedCount && owned[k] < cell) k++;
+    if (delta === 1) {
+      owned.copyWithin(k + 1, k, this.ownedCount);
+      owned[k] = cell;
+      this.ownedCount++;
+    } else {
+      owned.copyWithin(k, k + 1, this.ownedCount);
+      this.ownedCount--;
+    }
+    this.ownVersion++;
+    const w = g.W, row = (cell / w) | 0, col = cell - row * w;
+    const top = Math.max(0, row - 1), bottom = Math.min(g.H - 1, row + 1);
+    const left = Math.max(0, col - 1), right = Math.min(w - 1, col + 1);
+    for (let r = top; r <= bottom; r++) for (let c = left; c <= right; c++) {
+      const i = r * w + c;
+      const wasVisible = this.coverage[i] > 0;
+      this.coverage[i] += delta;
+      if (wasVisible !== (this.coverage[i] > 0)) this.touch(i);
+    }
+  }
+  update(g, p) {
+    const { changed, count, vis, coverage, mem, enemyCells, enemyIndex } = this;
+    const { owner, army, mount, cityMask } = g;
+    for (let j = 0; j < count; j++) {
+      const i = changed[j];
+      const wasEnemy = vis[i] === 1 && mem.eOwn[i] === 1;
+      vis[i] = coverage[i] > 0 ? 1 : 0;
+      const enemy = vis[i] === 1 && owner[i] >= 0 && owner[i] !== p;
+      if (wasEnemy !== enemy) {
+        if (enemy) {
+          enemyIndex[i] = this.enemyCount;
+          enemyCells[this.enemyCount++] = i;
+        } else {
+          const index = enemyIndex[i], last = enemyCells[--this.enemyCount];
+          enemyCells[index] = last;
+          enemyIndex[last] = index;
+        }
+      }
+      if (!vis[i]) continue;
+      if (mount[i]) mem.mount[i] = 1;
+      if (cityMask[i]) mem.city[i] = 1;
+      mem.eOwn[i] = enemy ? 1 : 0;
+      mem.eArmy[i] = enemy ? army[i] : 0;
+    }
+    const enemyGen = g.generals[1 - p];
+    if (enemyGen >= 0 && vis[enemyGen]) mem.eGen = enemyGen;
+    this.turn = g.turn;
+  }
+}
+
+class MatchJournal {
+  constructor(n) {
+    this.owner = new Int8Array(n).fill(GIO.EMPTY);
+    this.army = new Int32Array(n);
+    this.dirty = new Uint16Array(n);
+    this.mark = new Uint8Array(n);
+    this.count = 0;
+    this.score = new Float64Array(2);
+    this.views = [new MatchView(n), new MatchView(n)];
+  }
+  touch(i) {
+    if (this.mark[i]) return;
+    this.mark[i] = 1;
+    this.dirty[this.count++] = i;
+  }
+  sync(g) {
+    const [a, b] = this.views;
+    a.count = b.count = 0;
+    a.epoch++; b.epoch++;
+    const { owner, army, dirty, score, mark, views } = this;
+    const own = g.owner, arm = g.army, obst = g.obst;
+    for (let j = 0; j < this.count; j++) {
+      const i = dirty[j], from = owner[i], to = own[i];
+      mark[i] = 0;
+      if (from === to && army[i] === arm[i]) continue;
+      a.touch(i); b.touch(i);
+      if (from >= 0) score[from] -= army[i] + 1;
+      if (to >= 0) score[to] += arm[i] + 1;
+      if (from !== to) {
+        if (from >= 0) views[from].transfer(g, i, -1);
+        if (to >= 0) views[to].transfer(g, i, 1);
+      }
+      if (!obst[i] && (from === GIO.EMPTY && army[i] === 0) !== (to === GIO.EMPTY && arm[i] === 0)) {
+        a.freeVersion++; b.freeVersion++;
+      }
+      owner[i] = to;
+      army[i] = arm[i];
+    }
+    this.count = 0;
+    a.update(g, 0); b.update(g, 1);
+  }
 }
 function makeBot(spec) { if (spec === 'old') return FBOT.create(GENE.defaults()); if (spec && spec.gen3) return FBOT.create(spec.gen3); return SBOT.create(spec); }
 
 // 下一局。返回 { r: 甲方得分 1/0.5/0, t: tick 数 }；rec 为 true 时还返回每 tick 的走法，用来回放
-function play(specA, specB, m, sym, seed, rec) {
+function play(specA, specB, m, sym, seed, rec, onTick) {
   let early = -1;
-  const R = mapRec(m, sym), g = new GIO.Game(R), bots = [makeBot(specA), makeBot(specB)];
-  const st = bots.map(b => b.newState()), mem = [newMem(g.n), newMem(g.n)], rnd = rng32(seed), log = rec ? [] : null;
-  while (!g.over() && g.turn < MAXT) {
-    const acts = [-1, -1];
-    for (let p = 0; p < 2; p++) { memUpdate(g, p, mem[p]); acts[p] = bots[p].act(st[p], g, p, mem[p], rnd); }
-    if (log) log.push(acts[0], acts[1]);
-    const order = (g.turn % 2 === 0) ? [0, 1] : [1, 0];
-    for (const p of order) { const a = acts[p]; if (a < 0) continue; const t = (a / 8) | 0, k = a & 7, r = (t / GIO.P) | 0, c = t - r * GIO.P, dir = k >> 1;
-      g.move(p, r * g.W + c, (r + GIO.DR[dir]) * g.W + c + GIO.DC[dir], k & 1); }
-    g.tick();
-    // 提前判定：第 150 tick 以后，一方“兵力 + 地盘”是另一方的 4 倍以上，就算这一方赢（这种局面几乎不会被翻盘，省掉后面几百 tick）
-    if (!rec && g.turn >= 150 && g.turn % 10 === 0) { const sc = score(g); if (sc[0] > 4 * sc[1]) { early = 1; break; } if (sc[1] > 4 * sc[0]) { early = 0; break; } }
+  const R = mapRec(m, sym);
+  const journal = new MatchJournal(R.w * R.h);
+  const g = new GIO.Game(R, journal);
+  const a = makeBot(specA), b = makeBot(specB), sa = a.newState(), sb = b.newState();
+  const ma = journal.views[0].mem, mb = journal.views[1].mem;
+  const rnd = rng32(seed), log = rec ? [] : null;
+  const sc = journal.score, W = g.W;
+  for (let i = 0; i < g.n; i++) if (g.owner[i] !== GIO.EMPTY || g.army[i] !== 0) journal.touch(i);
+  journal.sync(g);
+
+  function move(p, action) {
+    if (action < 0) return;
+    const tile = action >> 3, k = action & 7, row = (tile / GIO.P) | 0;
+    const s = row * W + tile - row * GIO.P, dir = k >> 1;
+    g.move(p, s, s + GIO.DR[dir] * W + GIO.DC[dir], k & 1);
   }
-  const w = early >= 0 ? -2 : g.winner(); let r = early >= 0 ? early : w < 0 ? 0.5 : w === 0 ? 1 : 0;
-  if (w === -1) {      // 到上限：比兵力 + 地盘
-    const sc = score(g);
-    if (sc[0] > 1.2 * sc[1]) r = 1; else if (sc[1] > 1.2 * sc[0]) r = 0;
+
+  while (!g.over() && g.turn < MAXT) {
+    const aa = a.act(sa, g, 0, ma, rnd), ab = b.act(sb, g, 1, mb, rnd);
+    if (log) log.push(aa, ab);
+    if (g.turn & 1) { move(1, ab); move(0, aa); }
+    else { move(0, aa); move(1, ab); }
+    g.tick();
+    journal.sync(g);
+    if (onTick) onTick(g, aa, ab, sc, ma, mb);
+    if (!rec && g.turn >= 150 && g.turn % 10 === 0) {
+      if (sc[0] > 4 * sc[1]) { early = 1; break; }
+      if (sc[1] > 4 * sc[0]) { early = 0; break; }
+    }
+  }
+  const w = early >= 0 ? -2 : g.winner();
+  let r = early >= 0 ? early : w < 0 ? 0.5 : w === 0 ? 1 : 0;
+  if (w === -1) {
+    if (sc[0] > 1.2 * sc[1]) r = 1;
+    else if (sc[1] > 1.2 * sc[0]) r = 0;
   }
   return { r, t: g.turn, log, R };
 }

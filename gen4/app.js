@@ -1,7 +1,7 @@
 /* app.js — 页面：一键进化、存档续跑、曲线、观看 */
 (function () {
 'use strict';
-const V = '4.0.0', KEY = 'gen4-state-v1';
+const V = '4.1.0', KEY = 'gen4-state-v1';
 const $ = (id) => document.getElementById(id);
 $('ver').textContent = 'v' + V;
 

@@ -18,7 +18,8 @@ function prepare(rec) {
 }
 
 class Game {
-  constructor(R) {
+  constructor(R, journal = null) {
+    this.journal = journal;
     const W = this.W = R.w, H = this.H = R.h, n = this.n = W * H;
     this.owner = new Int8Array(n).fill(EMPTY); this.army = new Int32Array(n);
     this.mount = new Uint8Array(n); this.cityMask = new Uint8Array(n); this.obst = new Uint8Array(n);
@@ -41,10 +42,12 @@ class Game {
     else if (arm[e] >= send) arm[e] -= send;
     else { arm[e] = send - arm[e]; own[e] = p; }
     arm[s] = reserve;
+    const journal = this.journal;
+    if (journal) { journal.touch(s); journal.touch(e); }
     if (own[e] !== old && old >= 0) {
       const gi = this.generals.indexOf(e);
       if (gi >= 0) {
-        for (let i = 0; i < n; i++) if (own[i] === old) { arm[i] = Math.floor(arm[i] * 0.5 + 0.5); own[i] = p; }
+        for (let i = 0; i < n; i++) if (own[i] === old) { arm[i] = Math.floor(arm[i] * 0.5 + 0.5); own[i] = p; if (journal) journal.touch(i); }
         if (this.deaths.indexOf(old) < 0) { this.deaths.push(old); this.alive--; }
         this.cities.push(e); this.cityMask[e] = 1; this.generals[gi] = -1;
       }
@@ -55,16 +58,26 @@ class Game {
   afk(p) {
     if (this.deaths.indexOf(p) >= 0) {
       const g = this.generals[p]; this.generals[p] = -1;
-      if (g >= 0 && this.owner[g] === p) { for (let i = 0; i < this.n; i++) if (this.owner[i] === p) this.owner[i] = EMPTY; this.cities.push(g); this.cityMask[g] = 1; }
+      if (g >= 0 && this.owner[g] === p) { for (let i = 0; i < this.n; i++) if (this.owner[i] === p) { this.owner[i] = EMPTY; if (this.journal) this.journal.touch(i); } this.cities.push(g); this.cityMask[g] = 1; }
     } else { this.deaths.push(p); this.alive--; }
   }
   tick() {
     this.turn++;
+    const journal = this.journal;
     if (this.turn % 2 === 0) {
-      for (const g of this.generals) if (g >= 0) this.army[g]++;
-      for (const c of this.cities) if (this.owner[c] >= 0) this.army[c]++;
+      for (const g of this.generals) if (g >= 0) {
+        this.army[g]++;
+        if (journal) journal.touch(g);
+      }
+      for (const c of this.cities) if (this.owner[c] >= 0) {
+        this.army[c]++;
+        if (journal) journal.touch(c);
+      }
     }
-    if (this.turn % 50 === 0) for (let i = 0; i < this.n; i++) if (this.owner[i] >= 0) this.army[i]++;
+    if (this.turn % 50 === 0) for (let i = 0; i < this.n; i++) if (this.owner[i] >= 0) {
+      this.army[i]++;
+      if (journal) journal.touch(i);
+    }
   }
   over() { return this.alive <= 1; }
   winner() { if (this.alive > 1) return -1; for (let p = 0; p < 2; p++) if (this.deaths.indexOf(p) < 0) return p; return -1; }

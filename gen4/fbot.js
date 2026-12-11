@@ -29,6 +29,13 @@ function create(genome) {
   const blk = new Uint8Array(NT), ck = new Uint8Array(NT), pm = new Uint8Array(NT), nf = new Uint8Array(NT);
   const dA = new Int16Array(NT), dB = new Int16Array(NT), dC = new Int16Array(NT), dT = new Int16Array(NT), q = new Int16Array(NT), srcs = new Int16Array(NT);
   let nb = null;
+  let seenGame = null;
+  let viewOwner = -1, viewTurn = -2, viewState = null;
+  let big = -1;
+  const expandDist = new Int16Array(NT);
+  let expandGame = null, expandKey = -1, expandFree = -1, expandOwner = -1;
+  const gatherDist = new Int16Array(NT);
+  let gatherGame = null, gatherKey = -1, gatherRoot = -1, gatherOwner = -1;
   // 通用 BFS：pass 是 0/1 数组，maxD > 0 时只搜到这么远
   function bfs(n, src, ns, pass, dist, maxD) {
     dist.fill(-1, 0, n); let h = 0, t = 0;
@@ -51,15 +58,31 @@ function create(genome) {
       const myGen = g.generals[p]; if (myGen < 0) return -1;
       const meo = mem.eOwn, mea = mem.eArmy, mmo = mem.mount, mci = mem.city;
       // ---- 每 tick 铺一遍：自己的格、眼里的敌方格/兵、障碍、已知城市 ----
-      let big = -1;
-      for (let i = 0; i < n; i++) {
+      const view = mem.view;
+      const incremental = view && seenGame === g && viewOwner === p && viewState === st && viewTurn + 1 === T && view.turn === T;
+      const cells = incremental ? view.changed : null;
+      const limit = incremental ? view.count : n;
+      const recheckBig = !incremental || big < 0 || view.mark[big] === view.epoch;
+      if (recheckBig) big = -1;
+      for (let j = 0; j < limit; j++) {
+        const i = cells ? cells[j] : j;
         const k = vis[i], oi = own[i], m = oi === p ? 1 : 0; mine[i] = m;
         if (k) { en[i] = oi === op ? 1 : 0; ea[i] = arm[i]; } else { en[i] = meo[i]; ea[i] = mea[i]; }
         const isM = mount[i] === 1 && (k === 1 || mmo[i] === 1), fo = k === 0 && obst[i] === 1 && mmo[i] === 0 && mci[i] === 0;
         blk[i] = isM || fo ? 1 : 0;
         ck[i] = (k === 1 || mci[i] === 1) && cm[i] === 1 ? 1 : 0;
-        if (m && (big < 0 || arm[i] > arm[big])) big = i;
+        nf[i] = oi === EMPTY && !obst[i] && arm[i] === 0 ? 1 : 0;
+        if (m && (big < 0 || arm[i] > arm[big] || (arm[i] === arm[big] && i < big))) big = i;
       }
+      if (incremental && recheckBig) {
+        const owned = view.owned;
+        for (let j = 0; j < view.ownedCount; j++) {
+          const i = owned[j];
+          if (big < 0 || arm[i] > arm[big] || (arm[i] === arm[big] && i < big)) big = i;
+        }
+      }
+      seenGame = g; viewOwner = p; viewTurn = T; viewState = st;
+      if (view && !view.enemyCount && st.phase === 'open' && T < o.openWait) return -1;
       // 城市的归属（自己眼里的）指纹：决定两张距离图要不要重算
       let hA = 0, hT = 0; const cities = g.cities;
       for (let k = 0; k < cities.length; k++) { const c = cities[k]; if (c < 0 || c >= n) continue;
@@ -83,7 +106,13 @@ function create(genome) {
       const DA = st.dA;
       let threat = 0, threatCell = -1;
       if (o.defendOn) {
-        for (let i = 0; i < n; i++) if (vis[i] && own[i] === op && DA[i] >= 0 && DA[i] <= o.defendRange && arm[i] > 1) { const t = arm[i] - DA[i]; if (t > threat) { threat = t; threatCell = i; } }
+        const count = view ? view.enemyCount : n;
+        for (let j = 0; j < count; j++) {
+          const i = view ? view.enemyCells[j] : j, d = DA[i];
+          if ((!view && (!vis[i] || own[i] !== op)) || d < 0 || d > o.defendRange || arm[i] <= 1) continue;
+          const t = arm[i] - d;
+          if (t > threat || (t === threat && i < threatCell)) { threat = t; threatCell = i; }
+        }
         if (threatCell >= 0) {
           if (DA[threatCell] === 1 && arm[myGen] - 1 > arm[threatCell]) { for (let d = 0; d < 4; d++) if (nb[4 * myGen + d] === threatCell) return encD(W, myGen, d, false); }
           if (threat >= arm[myGen] - o.defendMargin) {
@@ -107,11 +136,11 @@ function create(genome) {
         return best;
       }
       // ---- 扩张一步 ----
-      for (let i = 0; i < n; i++) nf[i] = own[i] === EMPTY && !obst[i] && arm[i] === 0 ? 1 : 0;
       const cityIE = o.cityInExpand, eAW = o.expArmyW, eFW = o.expFreeW, eDW = o.expDistW;
       function expandMove(minArmy) {
         let bs = -1, bd = -1, score = -Infinity; const mA = Math.max(2, minArmy);
-        for (let s = 0; s < n; s++) { if (!mine[s]) continue; const us = s === myGen ? arm[s] - keepHome : arm[s]; if (us < mA) continue;
+        const owned = view && view.owned, count = owned ? view.ownedCount : n;
+        for (let j = 0; j < count; j++) { const s = owned ? owned[j] : j; if (!mine[s]) continue; const us = s === myGen ? arm[s] - keepHome : arm[s]; if (us < mA) continue;
           for (let d = 0; d < 4; d++) { const v = nb[4 * s + d]; if (v < 0) continue;
             if (cityIE && own[v] === EMPTY && cm[v] && vis[v]) { if (us - 1 > arm[v] + o.cityMargin) { const sc = 100 + arm[s]; if (sc > score) { score = sc; bs = s; bd = d; } } continue; }
             if (!nf[v]) continue;
@@ -119,18 +148,35 @@ function create(genome) {
             const sc = us * eAW + free * eFW + (DA[v] >= 0 ? DA[v] * eDW : 0) + rng() * 0.05; if (sc > score) { score = sc; bs = s; bd = d; } }
         }
         if (bs >= 0) return encD(W, bs, bd, false);
-        let ns = 0; for (let i = 0; i < n; i++) if (nf[i]) srcs[ns++] = i;
-        if (!ns) return -1;
-        for (let i = 0; i < n; i++) pm[i] = mine[i] || nf[i] ? 1 : 0;
-        bfs(n, srcs, ns, pm, dB, 0);
-        let s0 = -1; for (let s = 0; s < n; s++) if (mine[s] && usable(s) >= 2 && dB[s] > 0 && (s0 < 0 || arm[s] > arm[s0])) s0 = s;
-        if (s0 < 0) return -1; const d = stepDown(s0, dB, 1); return d >= 0 ? encD(W, s0, d, false) : -1;
+        if (!view || expandGame !== g || expandOwner !== p || expandKey !== view.ownVersion || expandFree !== view.freeVersion) {
+          let ns = 0;
+          for (let i = 0; i < n; i++) {
+            if (nf[i]) srcs[ns++] = i;
+            pm[i] = mine[i] || nf[i] ? 1 : 0;
+          }
+          bfs(n, srcs, ns, pm, expandDist, 0);
+          if (view) {
+            expandGame = g; expandOwner = p; expandKey = view.ownVersion; expandFree = view.freeVersion;
+          }
+        }
+        let s0 = -1;
+        for (let s = 0; s < n; s++) if (mine[s] && usable(s) >= 2 && expandDist[s] > 0 && (s0 < 0 || arm[s] > arm[s0])) s0 = s;
+        if (s0 < 0) return -1;
+        const d = stepDown(s0, expandDist, 1);
+        return d >= 0 ? encD(W, s0, d, false) : -1;
       }
       function gatherMove(rootCell) {
-        bfs1(n, rootCell, mine, dB, 0);
+        if (!view || gatherGame !== g || gatherOwner !== p || gatherKey !== view.ownVersion || gatherRoot !== rootCell) {
+          bfs1(n, rootCell, mine, gatherDist, 0);
+          if (view) {
+            gatherGame = g; gatherOwner = p; gatherKey = view.ownVersion; gatherRoot = rootCell;
+          }
+        }
         let bs = -1, score = -Infinity; const gw = o.gatherDistW;
-        for (let s = 0; s < n; s++) if (mine[s] && s !== rootCell && usable(s) >= 2 && dB[s] > 0) { const sc = (arm[s] - 1) + dB[s] * gw; if (sc > score) { score = sc; bs = s; } }
-        if (bs < 0) return -1; const d = stepDown(bs, dB, 2); return d >= 0 ? encD(W, bs, d, false) : -1;
+        for (let s = 0; s < n; s++) if (mine[s] && s !== rootCell && usable(s) >= 2 && gatherDist[s] > 0) { const sc = (arm[s] - 1) + gatherDist[s] * gw; if (sc > score) { score = sc; bs = s; } }
+        if (bs < 0) return -1;
+        const d = stepDown(bs, gatherDist, 2);
+        return d >= 0 ? encD(W, bs, d, false) : -1;
       }
       function idle(rootCell) { let a = idleG ? gatherMove(rootCell) : expandMove(2); if (a >= 0) return a; a = idleG ? expandMove(2) : gatherMove(rootCell); return a >= 0 ? a : -1; }
       function attackMove(stack, target) {
@@ -190,11 +236,24 @@ function create(genome) {
         let tgt = target;
         if (st.cityT >= 0 && !(bad[st.cityT] <= T && vis[st.cityT] && own[st.cityT] === EMPTY && arm[stack] > arm[st.cityT] + 1)) st.cityT = -1;
         if (st.cityT < 0 && threatCell < 0 && o.cityRange > 0) {
-          for (let i = 0; i < n; i++) pm[i] = !blk[i] && (!ck[i] || own[i] === EMPTY || mine[i]) ? 1 : 0;
-          bfs1(n, stack, pm, dB, o.cityRange);
-          let cBest = -1; const as = arm[stack];
-          for (let k = 0; k < cities.length; k++) { const i = cities[k]; if (i < 0 || i >= n) continue;
-            if (ck[i] && own[i] === EMPTY && vis[i] && bad[i] <= T && dB[i] > 0 && dB[i] <= o.cityRange && as - dB[i] > arm[i] + o.cityMargin && (cBest < 0 || dB[i] < dB[cBest] || (dB[i] === dB[cBest] && i < cBest))) cBest = i; }
+          let cBest = -1, candidateCount = 0;
+          const as = arm[stack], row = (stack / W) | 0, col = stack - row * W;
+          for (let k = 0; k < cities.length; k++) {
+            const i = cities[k];
+            if (!vis[i] || !ck[i] || own[i] !== EMPTY || bad[i] > T) continue;
+            const r = (i / W) | 0;
+            const lowerBound = Math.abs(r - row) + Math.abs(i - r * W - col);
+            if (lowerBound <= o.cityRange && as - lowerBound > arm[i] + o.cityMargin) srcs[candidateCount++] = i;
+          }
+          if (candidateCount) {
+            for (let i = 0; i < n; i++) pm[i] = !blk[i] && (!ck[i] || own[i] === EMPTY || mine[i]) ? 1 : 0;
+            bfs1(n, stack, pm, dB, o.cityRange);
+            for (let k = 0; k < candidateCount; k++) {
+              const i = srcs[k], d = dB[i];
+              if (d > 0 && d <= o.cityRange && as - d > arm[i] + o.cityMargin &&
+                  (cBest < 0 || d < dB[cBest] || (d === dB[cBest] && i < cBest))) cBest = i;
+            }
+          }
           st.cityT = cBest;
         }
         if (st.cityT >= 0) tgt = st.cityT;
