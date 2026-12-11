@@ -46,6 +46,21 @@ const GENES = [
   { k: 'inferEW',     v: 2.0,  lo: 0,   hi: 5,   int: 0, name: '推测王城：靠近敌方地盘的权重' },
   { k: 'inferMW',     v: 0.5,  lo: 0,   hi: 3,   int: 0, name: '推测王城：离我远的权重' },
   { k: 'minGenDist',  v: 15,   lo: 8,   hi: 20,  int: 1, name: '推测王城：至少离我几格（直线）' },
+  // Missing switches in an existing genome keep its original policy.
+  { kind: 'bool', k: 'tacticalOn', v: false, name: '进攻：有限前瞻与绕开主力' },
+  { k: 'tacticalDepth', v: 3, lo: 2, hi: 4, int: 1, name: '进攻：前瞻步数' },
+  { k: 'tacticalRisk', v: 0.85, lo: 0.25, hi: 2, int: 0, name: '进攻：敌军反击权重' },
+  { k: 'tacticalDetour', v: 1, lo: 0, hi: 3, int: 1, name: '进攻：允许绕路几格' },
+  { kind: 'bool', k: 'beliefOn', v: false, name: '迷雾：推断消失的敌军' },
+  { k: 'beliefTicks', v: 3, lo: 1, hi: 5, int: 1, name: '迷雾：保留推断几 tick' },
+  { k: 'beliefMin', v: 9, lo: 4, hi: 30, int: 1, name: '迷雾：跟踪主力的最低兵力' },
+  { k: 'beliefWeight', v: 0.8, lo: 0.2, hi: 1.5, int: 0, name: '迷雾：推断的风险权重' },
+  { kind: 'bool', k: 'cityROI', v: false, name: '城市：按回本速度选择' },
+  { k: 'cityPayback', v: 125, lo: 35, hi: 260, int: 1, name: '城市：最多几 tick 回本' },
+  { k: 'cityPace', v: 2, lo: 0, hi: 8, int: 0, name: '城市：绕路每步折算多少兵' },
+  { kind: 'bool', k: 'timedDefend', v: false, name: '算账守家：按行动顺序与到达时间回援' },
+  { k: 'defSlack', v: 1, lo: 0, hi: 4, int: 1, name: '算账守家：提前几 tick 出发' },
+
 ];
 const LABEL = { gather: '集结', expand: '扩张' };
 function defaults() { const g = {}; for (const d of GENES) g[d.k] = Array.isArray(d.v) ? d.v.slice() : d.v; return g; }
@@ -243,8 +258,15 @@ function cross(a, b, rnd) { const A = fill(a.genome), B = fill(b.genome), g = {}
 
 // 你在 iPad 上跑出来的 gen3 第 59 代冠军（1155 代，天梯 +2525，对原 bot 66.5%）：gen4 的对照组
 const C59 = {"openWait": 26, "expandUntil": 49, "gatherTicks": 22, "attackMin": 24, "attackPlus": 21, "cityRange": 7, "cityMargin": 5, "defendRange": 5, "defendMargin": 2, "defendHold": 7, "keepHome": 2, "expArmyW": 0.61, "expFreeW": 0.51, "expDistW": 0.15, "gatherDistW": 0.07, "cycleEvery": 50, "cycleLen": 6, "interceptMin": 1, "defendOn": false, "interceptOn": true, "cycleOn": false, "cityInExpand": false, "halfAtHome": true, "chaseBig": false, "idleOrder": ["gather", "expand"]};
-// gen4 起点 = 第 59 代 + 两样新本事（顺着兵链集兵、猜对方王城）。“算账守家”先关着，让进化自己决定开不开
-function seed4() { return Object.assign(fill(C59), { chainGather: true, inferGen: true, smartDefend: false }); }
+// Fresh saves use the tested preset. Old saves fill missing genes from the
+// table above, keeping the original behavior until those switches evolve.
+function seed4() {
+  return Object.assign(fill(C59), {
+    attackMin: 20, attackPlus: 8,
+    smartDefend: true, timedDefend: true, defSlack: 0,
+    cityROI: true,
+  });
+}
 const GENE = { GENES, defaults, fill, diff, show, create, mutate, cross, C59, seed4 };
 if (typeof module !== 'undefined' && module.exports) module.exports = GENE; else root.GENE = GENE;
 })(typeof self !== 'undefined' ? self : this);
