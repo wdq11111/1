@@ -1,5 +1,5 @@
 /* mcts.js — gen6：不用神经网络的搜索 bot。
- * v6.1.0：上一个方向可以“接着走”（少来回换主意）；1/4 的推演假设对手正冲我王城；局面评估加城市和王城危险度；猜王城时更偏向离我远的格。
+ * v6.2.0：正常/冲家分开计分，限制单步推演预算；迷雾按公开总量重建。
  * 每 EVERY 个 tick 做一次决策：
  *   1. 列出几个“大方向”（照常 / 扩张 / 回家集兵 / 回防 / 打对方王城 / 打敌方大兵团 / 清边境 / 打城市）。
  *   2. 迷雾里看不见的东西先“猜”成一个完整局面（确定化）：对方王城在哪、迷雾里有多少敌方地盘和兵（用排行榜总数倒推）。
@@ -12,6 +12,7 @@
 'use strict';
 const GIO = root.GIO || require('./sim.js');
 const GENE = root.GENE || require('./gbot.js');
+const PBOT = root.PBOT || require('./pbot.js');
 const MBOT = root.MBOT || require('./mbot.js');
 const MATCH_J = () => root.MATCH || require('./match.js');
 const { P, EMPTY, MOUNTAIN, DR, DC } = GIO;
@@ -21,14 +22,29 @@ const LABEL = { auto: '照常（gen5 打法）', expand: '扩张', gather: '回�
 
 function rng32(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 
+// Keep stress evidence separate from its intentionally oversampled first pair.
+function scenario(j, weight) {
+  if (weight <= 0) return { stress: false, world: j };
+  if (weight >= 1) return { stress: true, world: j };
+  const prev = j === 0 ? 0 : j === 1 ? 0 : Math.max(1, Math.min(j - 1, Math.round(j * weight)));
+  const next = j === 0 ? 0 : Math.max(1, Math.min(j, Math.round((j + 1) * weight)));
+  return next > prev ? { stress: true, world: prev } : { stress: false, world: j - prev };
+}
+function blended(n, a, nn, na, w) {
+  return nn && na ? (1 - w) * n / nn + w * a / na : nn ? n / nn : na ? a / na : 0.5;
+}
+function limitScore(score, p) {
+  const a = score[p], b = score[1 - p];
+  return 5 * a > 6 * b ? 1 : 5 * b > 6 * a ? 0 : 0.5;
+}
 function create(opts) {
   opts = opts || {};
   const budget = Math.max(4, opts.budget | 0 || 100);
-  const HORIZON = opts.horizon || 40, BIAS = opts.bias !== undefined ? opts.bias : 0.02, CITYW = opts.cityW !== undefined ? opts.cityW : 10, OPPATK = opts.oppAtk !== undefined ? opts.oppAtk : 0.25, EVERY = opts.every || 10, START = opts.start || 24;
+  const HORIZON = opts.horizon || 40, BIAS = opts.bias !== undefined ? opts.bias : 0.02, CITYW = opts.cityW !== undefined ? opts.cityW : 10, OPPATK = opts.oppAtk !== undefined ? Math.max(0, Math.min(1, Number(opts.oppAtk) || 0)) : 0.25, EVERY = opts.every || 10, START = opts.start || 24;
   const myG = opts.genome || GENE.seed5(), opG = opts.oppGenome || GENE.seed5();
   const minGen = GENE.fill(myG).minGenDist, expandUntil = GENE.fill(opG).expandUntil;
-  const real = MBOT.create(myG), simMe = MBOT.create(myG), simOp = MBOT.create(opG);
-  let qa = null, da = null;
+  const real = MBOT.create(myG), simMe = MBOT.create(myG), simOp = PBOT.create(opG), stressOp = MBOT.create(opG);
+  let qa = null, da = null, threatDist = null;
 
   function bfsFrom(W, H, srcs, pass, dist) {
     const n = W * H; dist.fill(-1, 0, n); if (!qa || qa.length < n) qa = new Int32Array(n);
@@ -44,10 +60,10 @@ function create(opts) {
   function knowledge(S, g, p, mem) {
     const n = g.n, W = g.W, H = g.H, vis = mem.vis, op = 1 - p, own = g.owner, arm = g.army;
     const eOwn = new Uint8Array(n), eArm = new Int32Array(n);
-    let knownLand = 0, knownArmy = 0, visArmy = 0;
+    let knownLand = 0, knownArmy = 0;
     for (let i = 0; i < n; i++) {
-      if (vis[i]) { if (own[i] === op) { eOwn[i] = 1; eArm[i] = arm[i]; visArmy += arm[i]; } }
-      else if (mem.eOwn[i]) { eOwn[i] = 1; eArm[i] = Math.max(1, mem.eArmy[i]); }
+      if (vis[i]) { if (own[i] === op) { eOwn[i] = 1; eArm[i] = arm[i]; } }
+      else if (mem.eOwn[i]) { eOwn[i] = 1; eArm[i] = Math.max(0, mem.eArmy[i]); }
       if (eOwn[i]) { knownLand++; knownArmy += eArm[i]; }
     }
     const lb = mem.lb, eLand = lb ? lb.land[op] : knownLand, eArmy = lb ? lb.score[op] - lb.land[op] : knownArmy;
@@ -62,18 +78,19 @@ function create(opts) {
       const srcs = []; for (let i = 0; i < n; i++) if (eOwn[i]) srcs.push(i);
       const dE = srcs.length ? bfsFrom(W, H, srcs, pass, new Int16Array(n)) : null;
       const seen = S.b.seen, gr = (myGen / W) | 0, gc = myGen - gr * W;
-      for (let md = minGen; md >= 0 && !(cand && cand.length); md -= 3) {
+      for (let md = minGen; ; md = Math.max(0, md - 3)) {
         cand = []; wts = [];
         for (let i = 0; i < n; i++) {
-          if (g.obst[i] || vis[i] || (seen && seen[i] && !eOwn[i])) continue;
+          if (g.obst[i] || vis[i] || (seen && seen[i])) continue;
           const r = (i / W) | 0, c = i - r * W; if (Math.abs(r - gr) + Math.abs(c - gc) < md) continue;
           const d = dE ? dE[i] : 0, far = Math.abs(r - gr) + Math.abs(c - gc); const w = (dE ? (d < 0 ? 0.002 : Math.exp(-0.35 * d)) : 1) * Math.exp(0.04 * far);
           cand.push(i); wts.push(w);
         }
+        if (cand.length || md === 0) break;
       }
     }
     let gBest = -1; if (cand) { let bw = -1; for (let k = 0; k < cand.length; k++) if (wts[k] > bw) { bw = wts[k]; gBest = cand[k]; } }
-    return { eOwn, eArm, knownLand, knownArmy, visArmy, eLand, eArmy, eGen, cand, wts, gBest, myGen };
+    return { eOwn, eArm, eLand, eArmy, eGen, cand, wts, gBest, myGen };
   }
 
   // ---- 猜一个完整局面 ----
@@ -99,34 +116,60 @@ function create(opts) {
       }
       if (K.eOwn[i]) { owner[i] = op; army[i] = K.eArm[i]; }
     }
-    let land = K.knownLand, armyNow = K.knownArmy;
-    if (gen >= 0 && owner[gen] !== op) { owner[gen] = op; army[gen] = 1; land++; armyNow++; }
-    // 迷雾里还差的地盘：从猜的王城往外长
-    const hidden = [];
-    if (gen >= 0) {
-      if (!da || da.length < n) da = new Int16Array(n);
-      const pass = new Uint8Array(n); for (let i = 0; i < n; i++) pass[i] = !vis[i] && owner[i] !== MOUNTAIN && !(g.obst[i] && owner[i] !== op) ? 1 : 0;
-      pass[gen] = 1; bfsFrom(W, H, [gen], pass, da);
-      const order = []; for (let i = 0; i < n; i++) if (da[i] > 0) order.push(i);
-      order.sort((a, b) => da[a] - da[b] + (rnd() - 0.5) * 1.5);
-      for (const i of order) { if (land >= K.eLand) break; if (owner[i] !== EMPTY || army[i] !== 0) continue; owner[i] = op; army[i] = 1; land++; armyNow++; hidden.push(i); }
+    // Visible cells are immutable. Reconcile stale memory only in fog.
+    if (gen >= 0 && !vis[gen]) owner[gen] = op;
+    if (!da || da.length < n) da = new Int16Array(n);
+    const pass = new Uint8Array(n), sources = [];
+    for (let i = 0; i < n; i++) {
+      pass[i] = owner[i] !== p && owner[i] !== MOUNTAIN && (!g.obst[i] || owner[i] === op) ? 1 : 0;
+      if ((vis[i] && owner[i] === op) || i === gen) sources.push(i);
     }
-    // 迷雾里还差的兵：一半放王城，其余堆成一两个兵团
-    let rest = K.eArmy - armyNow;
-    if (rest > 0 && gen >= 0) {
-      const g0 = Math.round(rest * (0.35 + 0.3 * rnd())); army[gen] += g0; rest -= g0;
-      const pool = hidden.length ? hidden : [gen];
-      while (rest > 0) { const c = pool[(rnd() * pool.length) | 0], add = Math.max(1, Math.ceil(rest * (0.4 + 0.6 * rnd()))); army[c] += add; rest -= add; }
-    } else if (rest < 0) {   // 记忆里的兵比实际多（旧记忆）：把迷雾里记得的兵按比例压下去
-      let fogArmy = 0; for (let i = 0; i < n; i++) if (!vis[i] && owner[i] === op) fogArmy += army[i] - 1;
-      if (fogArmy > 0) { const f = Math.max(0, 1 + rest / fogArmy); for (let i = 0; i < n; i++) if (!vis[i] && owner[i] === op) army[i] = 1 + Math.floor((army[i] - 1) * f); }
+    bfsFrom(W, H, sources, pass, da);
+    let visibleLand = 0, visibleArmy = 0;
+    const remembered = [], free = [], pool = [];
+    for (let i = 0; i < n; i++) {
+      if (vis[i]) { if (owner[i] === op) { visibleLand++; visibleArmy += army[i]; } continue; }
+      if (i === gen) { pool.push(i); continue; }
+      const d = da[i] < 0 ? n : da[i];
+      if (owner[i] === op) remembered.push({ i, d, tie: rnd() });
+      else if (pass[i] && owner[i] === EMPTY && army[i] === 0) free.push({ i, d, tie: rnd() });
+    }
+    const order = (a, b) => a.d - b.d || a.tie - b.tie || a.i - b.i;
+    const targetLand = Math.max(pool.length, K.eLand - visibleLand);
+    remembered.sort(order); free.sort(order);
+    for (const {i} of remembered) {
+      if (pool.length < targetLand) pool.push(i);
+      else { owner[i] = EMPTY; army[i] = g.obst[i] ? Math.max(0, S.cityA[i] >= 0 ? S.cityA[i] : 45) : 0; }
+    }
+    for (const {i} of free) { if (pool.length >= targetLand) break; owner[i] = op; pool.push(i); }
+    // When ordinary cells are insufficient, public obstacles that aren't
+    // known mountains can plausibly be hidden conquered cities.
+    for (let i = 0; i < n && pool.length < targetLand; i++) {
+      if (vis[i] || mem.mount[i] || !g.obst[i] || owner[i] === op) continue;
+      const m = mountains.indexOf(i);
+      if (m >= 0) { mountains.splice(m, 1); cities.push(i); cityArmies.push(0); }
+      owner[i] = op; army[i] = 0; pool.push(i);
+    }
+    const targetArmy = Math.max(0, K.eArmy - visibleArmy);
+    let current = 0; for (const i of pool) { if (!K.eOwn[i]) army[i] = 1; current += army[i]; }
+    if (current > targetArmy) {
+      // Cumulative proportional rounding keeps the exact public total.
+      let prefix = 0, placed = 0;
+      for (const i of pool) { prefix += army[i]; const upto = Math.floor(prefix * targetArmy / current); army[i] = upto - placed; placed = upto; }
+    } else if (pool.length) {
+      let rest = targetArmy - current;
+      if (pool[0] === gen) { const a = Math.round(rest * (0.35 + 0.3 * rnd())); army[gen] += a; rest -= a; }
+      while (rest > 0) {
+        const c = pool[(rnd() * pool.length) | 0], add = Math.max(1, Math.ceil(rest * (0.4 + 0.6 * rnd())));
+        army[c] += add; rest -= add;
+      }
     }
     const gens = [0, 0]; gens[p] = g.generals[p]; gens[op] = gen;
     return { w: W, h: H, generals: gens, mountains, cities, cityArmies, owner, army };
   }
 
   // ---- 一次推演：返回 0..1（我方视角）----
-  function rollout(S, g, p, mem, world, force, seed, j) {
+  function rollout(S, g, p, mem, world, force, seed, stress) {
     const MATCH = MATCH_J(), op = 1 - p, n = g.n, W = g.W;
     if (world.generals[op] < 0) return 0.5;
     const R = { w: world.w, h: world.h, generals: world.generals.slice(), mountains: world.mountains, cities: world.cities, cityArmies: world.cityArmies };
@@ -137,37 +180,62 @@ function create(opts) {
     const vm = journal.views[p].mem;
     vm.mount.set(mem.mount); vm.city.set(mem.city); vm.eOwn.set(mem.eOwn); vm.eArmy.set(mem.eArmy); vm.eGen = mem.eGen;
     journal.sync(g2);
-    const stMe = structuredClone(S.b); stMe.tKey = -1; stMe.tTgt = -2; stMe.force = force ? Object.assign({}, force) : null;
-    const stOp = simOp.newState(); if (g.turn >= expandUntil) { stOp.phase = 'gather'; stOp.phaseAt = g.turn; }
+    const stMe = structuredClone(S.b); stMe.tKey = -1; stMe.tTgt = -2; stMe.force = force ? Object.assign({}, force, { until: Math.min(force.until, g.turn + EVERY) }) : null;
+    const opponent = stress ? stressOp : simOp;
+    const stOp = opponent.newState(); if (g.turn >= expandUntil) { stOp.phase = 'gather'; stOp.phaseAt = g.turn; }
     // 一部分推演里假设对手正在冲我的王城（看清最坏情况）
-    if (OPPATK && ((j * 0.618034) % 1) < OPPATK) stOp.force = { k: 'attack', t: g.generals[p], s: -1, until: g.turn + 30 };
-    const mOp = journal.views[op].mem, rnd = rng32(seed);
+    if (stress) stOp.force = { k: 'attack', t: g.generals[p], s: -1, until: g.turn + 30 };
+    const mOp = journal.views[op].mem;
     const bots = [null, null], sts = [null, null], mems = [null, null];
-    bots[p] = simMe; sts[p] = stMe; mems[p] = vm; bots[op] = simOp; sts[op] = stOp; mems[op] = mOp;
+    bots[p] = simMe; sts[p] = stMe; mems[p] = vm; bots[op] = opponent; sts[op] = stOp; mems[op] = mOp;
     const move = (q, action) => { if (action < 0) return; const tile = action >> 3, k = action & 7, row = (tile / P) | 0;
       const s = row * W + tile - row * P, dir = k >> 1; g2.move(q, s, s + DR[dir] * W + DC[dir], k & 1); };
     const end = Math.min(g.turn + HORIZON, MATCH.MAXT);
     while (!g2.over() && g2.turn < end) {
-      const a0 = bots[0].act(sts[0], g2, 0, mems[0], rnd), a1 = bots[1].act(sts[1], g2, 1, mems[1], rnd);
+      const tickSeed = seed ^ Math.imul(g2.turn + 1, 0x9e3779b1);
+      const a0 = bots[0].act(sts[0], g2, 0, mems[0], rng32(tickSeed ^ (p === 0 ? 0x243f6a88 : 0x13198a2e)));
+      const a1 = bots[1].act(sts[1], g2, 1, mems[1], rng32(tickSeed ^ (p === 1 ? 0x243f6a88 : 0x13198a2e)));
       if (g2.turn & 1) { move(1, a1); move(0, a0); } else { move(0, a0); move(1, a1); }
       g2.tick(); journal.sync(g2);
     }
     if (g2.over()) return g2.winner() === p ? 1 : 0;
-    const sc = journal.score; let me = sc[p] + 1, you = sc[op] + 1;
-    if (CITYW) for (const c of g2.cities) { const o = g2.owner[c]; if (o === p) me += CITYW; else if (o === op) you += CITYW; }
+    const sc = journal.score;
+    if (g2.turn >= MATCH.MAXT) return limitScore(sc, p);
+    let me = sc[p] + 1, you = sc[op] + 1;
+    if (CITYW > 0) {
+      const future = Math.min(MATCH.MAXT, g2.turn + 2 * CITYW);
+      const growth = (future >> 1) - (g2.turn >> 1);
+      const pulse = Math.floor(future / 50) - Math.floor(g2.turn / 50);
+      me += growth + pulse * journal.land[p]; you += growth + pulse * journal.land[op];
+      for (const c of g2.cities) { const o = g2.owner[c]; if (o === p) me += growth; else if (o === op) you += growth; }
+    }
     const v = 0.5 + 0.5 * Math.tanh(1.5 * Math.log(me / you));
     return Math.min(1, Math.max(0, v - 0.2 * danger(g2, p) + 0.1 * danger(g2, op)));
   }
 
-  // 王城危险度 0..1：5 格以内有对方兵团，兵力比王城多（扣掉走过来的路程）
+  // Earliest reachable threat, bounded to five moves; mountains block it.
   function danger(g2, q) {
     const gen = g2.generals[q]; if (gen < 0) return 1;
-    const W = g2.W, gr = (gen / W) | 0, gc = gen - gr * W, own = g2.owner, arm = g2.army, def = arm[gen];
-    let worst = 0;
-    for (let r = Math.max(0, gr - 5); r <= Math.min(g2.H - 1, gr + 5); r++) for (let c = Math.max(0, gc - 5); c <= Math.min(W - 1, gc + 5); c++) {
-      const i = r * W + c, o = own[i]; if (o < 0 || o === q) continue;
-      const d = Math.abs(r - gr) + Math.abs(c - gc); if (d > 5) continue;
-      const x = (arm[i] - d - def) / (def + 5); if (x > worst) worst = x;
+    const W = g2.W, H = g2.H, own = g2.owner, arm = g2.army, def = arm[gen];
+    const horizon = Math.min(5, MATCH_J().MAXT - g2.turn);
+    if (!qa || qa.length < g2.n) qa = new Int32Array(g2.n);
+    if (!threatDist || threatDist.length < g2.n) threatDist = new Int8Array(g2.n);
+    const ds = threatDist; ds.fill(-1, 0, g2.n); ds[gen] = 0; qa[0] = gen;
+    let worst = 0, hi = 1;
+    for (let lo = 0; lo < hi; lo++) {
+      const i = qa[lo], r = (i / W) | 0, c = i % W, d = ds[i];
+      if (d && own[i] === 1 - q) {
+        const end = g2.turn + d - 1;
+        const growth = (end >> 1) - (g2.turn >> 1) + Math.floor(end / 50) - Math.floor(g2.turn / 50);
+        worst = Math.max(worst, (arm[i] - d - def - growth) / (def + 5));
+      }
+      if (d >= horizon) continue;
+      for (let k = 0; k < 4; k++) {
+        const rr = r + DR[k], cc = c + DC[k];
+        if (rr < 0 || rr >= H || cc < 0 || cc >= W) continue;
+        const j = rr * W + cc;
+        if (ds[j] < 0 && !g2.mount[j]) { ds[j] = d + 1; qa[hi++] = j; }
+      }
     }
     return Math.min(1, worst);
   }
@@ -178,7 +246,8 @@ function create(opts) {
     const C = [{ k: 'auto', force: null }];
     // 上一个方向还没走完：把“接着走”也当一个候选，避免来回换主意
     const F = S.b.force;
-    if (F && S.last && S.last.k !== 'auto' && T < F.until + 5 && !(F.t >= 0 && own[F.t] === p))
+    if (F && S.last && S.last.k !== 'auto' && T < F.until + 5 && (F.k !== 'attack' || MBOT.validForce(F, g, p, mem, S.b.seen))
+        && !(F.s >= 0 && (own[F.s] !== p || arm[F.s] <= 1)))
       C.push({ k: 'cont', base: S.last.k, force: Object.assign({}, F, { until: Math.max(F.until, T + 10) }) });
     C.push({ k: 'expand', force: { k: 'expand', until: T + 10 } });
     C.push({ k: 'gather', force: { k: 'gather', until: T + 16 } });
@@ -204,28 +273,46 @@ function create(opts) {
     for (let i = 0; i < n; i++) if (!vis[i] && mem.city[i] && K.eOwn[i] && i !== gt) cs.push({ c: i, d: 99, e: true });
     cs.sort((a, b) => a.d - b.d);
     for (const x of cs.slice(0, 2)) C.push({ k: x.e ? 'ecity' : 'city', t: x.c, force: { k: 'attack', t: x.c, s: -1, until: T + 15 } });
-    return C;
+    const unique = new Set();
+    return C.filter(c => {
+      if (!c.force) return true;
+      if (c.k !== 'cont' && c.force.k === 'attack') c.force.intent = c.k;
+      const f = c.force, key = [f.k, f.t, f.s, f.prev, Math.min(f.until, T + EVERY), f.intent].join(':');
+      if (unique.has(key)) return false;
+      unique.add(key); return true;
+    });
   }
 
   function decide(S, g, p, mem, rnd) {
-    const K = knowledge(S, g, p, mem), C = candidates(S, g, p, mem, K);
-    const worlds = [], seeds = [];
+    const K = knowledge(S, g, p, mem), all = candidates(S, g, p, mem, K);
+    const maxCandidates = Math.max(1, Math.floor(budget / (OPPATK > 0 && OPPATK < 1 ? 2 : 1)));
+    const C = all.slice(0, maxCandidates), worlds = [], seeds = [];
     const world = (j) => { while (worlds.length <= j) { worlds.push(determinize(S, g, p, mem, K, rnd)); seeds.push((rnd() * 2 ** 31) | 0); } return worlds[j]; };
-    const sum = new Float64Array(C.length), cnt = new Int32Array(C.length);
-    let rem = C.map((_, i) => i);
+    const normal = new Float64Array(C.length), attack = new Float64Array(C.length);
+    const nc = new Int32Array(C.length), ac = new Int32Array(C.length);
+    const value = c => blended(normal[c], attack[c], nc[c], ac[c], OPPATK);
+    const score = c => { const v = value(c); return C[c].k === 'auto' ? v + BIAS * v * (1 - v) : v; };
+    let rem = C.map((_, i) => i), used = 0, j = 0;
     const rounds = Math.max(1, Math.ceil(Math.log2(C.length)));
-    let used = 0;
     for (let r = 0; r < rounds && rem.length > 1; r++) {
-      const left = budget - used, per = Math.max(1, Math.floor(left / ((rounds - r) * rem.length)));
-      for (const c of rem) for (let k = 0; k < per; k++) { const j = cnt[c]; sum[c] += rollout(S, g, p, mem, world(j), C[c].force, seeds[j], j); cnt[c]++; used++; }
-      const mean = (c) => sum[c] / Math.max(1, cnt[c]) + (C[c].k === 'auto' ? BIAS : 0);
-      rem.sort((a, b) => mean(b) - mean(a));
+      const left = budget - used;
+      const min = r === 0 && OPPATK > 0 && OPPATK < 1 ? 2 : 1;
+      const per = Math.min(Math.floor(left / rem.length), Math.max(min, Math.floor(left / ((rounds - r) * rem.length))));
+      for (let k = 0; k < per; k++, j++) {
+        const x = scenario(j, OPPATK), w = world(x.world);
+        for (const c of rem) {
+          const v = rollout(S, g, p, mem, w, C[c].force, seeds[x.world], x.stress);
+          if (x.stress) { attack[c] += v; ac[c]++; } else { normal[c] += v; nc[c]++; }
+          used++;
+        }
+      }
+      rem.sort((a, b) => score(b) - score(a) || a - b);
       rem = rem.slice(0, Math.ceil(rem.length / 2));
     }
     const best = rem[0], ch = C[best];
     const lab = (c) => c.k === 'cont' ? '继续：' + LABEL[c.base] : LABEL[c.k];
-    S.last = { T: g.turn, k: ch.k === 'cont' ? ch.base : ch.k, label: lab(ch), score: sum[best] / Math.max(1, cnt[best]), n: used,
-      all: C.map((c, i) => ({ k: c.k, label: lab(c), v: cnt[i] ? sum[i] / cnt[i] : null, n: cnt[i] })) };
+    S.last = { T: g.turn, k: ch.k === 'cont' ? ch.base : ch.k, label: lab(ch), score: value(best), n: used,
+      all: C.map((c, i) => ({ k: c.k, label: lab(c), v: nc[i] + ac[i] ? value(i) : null, n: nc[i] + ac[i], normal: nc[i], stress: ac[i] })) };
     return ch.force ? Object.assign({}, ch.force) : null;
   }
 
@@ -236,6 +323,12 @@ function create(opts) {
       const n = g.n, vis = mem.vis;
       if (!S.cityA || S.cityA.length !== n) { S.cityA = new Int32Array(n).fill(-1); S.rs = (rng() * 2 ** 31) | 0; }
       for (const c of g.cities) if (c >= 0 && vis && vis[c] && g.owner[c] === EMPTY) S.cityA[c] = g.army[c];
+      if (vis) {
+        if (!S.b.seen || S.b.seen.length !== n) S.b.seen = new Uint8Array(n);
+        const view = mem.view;
+        if (view) { for (let j = 0; j < view.count; j++) { const i = view.changed[j]; if (vis[i]) S.b.seen[i] = 1; } }
+        else { for (let i = 0; i < n; i++) if (vis[i]) S.b.seen[i] = 1; }
+      }
       if (vis && g.turn >= S.next && g.generals[p] >= 0) {
         S.next = g.turn + EVERY;
         // 搜索时 bot 的内部缓存会被推演用的另一个实例改不到；真实执行者的缓存不受影响
@@ -247,6 +340,7 @@ function create(opts) {
   };
 }
 
-const MCTS = { create, LABEL };
+const MCTS = { create, LABEL, scenario, blended, limitScore };
 if (typeof module !== 'undefined' && module.exports) module.exports = MCTS; else root.MCTS = MCTS;
 })(typeof self !== 'undefined' ? self : this);
+

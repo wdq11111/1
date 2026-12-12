@@ -20,3 +20,4 @@ self.onmessage = async (e) => {
     }
   } catch (err) { self.postMessage({ id, kind: d.kind, err: String(err && err.message || err) }); }
 };
+
