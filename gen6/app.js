@@ -1,7 +1,7 @@
 /* app.js — gen6 页面：MCTS 对 gen5 冠军的后台对战、战绩、观看、导出 MP4 */
 (function () {
 'use strict';
-const V = '6.1.0', KEY = 'gen6-state-v1', LEVELS = [50, 100, 200, 400];
+const V = '6.2.0', KEY = 'gen6-state-v1-' + V, LEVELS = [50, 100, 200, 400];
 const $ = (id) => document.getElementById(id), sleep = (ms) => new Promise(r => setTimeout(r, ms));
 $('ver').textContent = 'v' + V;
 
@@ -279,3 +279,4 @@ $('share').onclick = async () => { if (!blob) return; try { await navigator.shar
 
 render(); mapsReady.then(newWatch);
 })();
+

@@ -1,6 +1,6 @@
-/* mbot.js — gen6：gen5 的 pbot.js 原样复制，只加了一个“指令”钩子 st.force = { k, until, t }，给 mcts.js 用：
+/* mbot.js — gen6：以 gen5 的 pbot.js 为基础，加入修正后的守家和“指令”钩子 st.force = { k, until, t }，给 mcts.js 用：
  *   k = 'expand' 扩张 / 'gather' 回家集兵 / 'defend' 回防 / 'attack' 用最大的兵团打格子 t。
- *   T < until 且家里没有危险时按指令走，否则照 gen5 冠军原来的打法。st.force 为空时和 pbot.js 完全一样。
+ *   T < until 且家里没有危险时按指令走，否则照 gen5 冠军原来的打法。作为对照的 pbot.js 不变。
  * 下面是 pbot.js 原来的说明：
  * pbot.js — gen5 策略（在 gen4 v4.1.0 的 sbot 上加：树上背包集兵、多格扩张路线、随回合变化的阈值、看排行榜）。
  * 下面是 gen4 原来的说明：
@@ -23,6 +23,18 @@ function adj(W, H) {
 }
 const encD = (W, s, d, half) => { const r = (s / W) | 0, c = s - r * W; return (r * P + c) * 8 + d * 2 + (half ? 1 : 0); };
 
+function validForce(F, g, p, mem, seen, visibility) {
+  if (F.k !== 'attack') return true;
+  const t = F.t, vis = visibility || mem.vis, op = 1 - p;
+  if (t < 0 || t >= g.n || g.owner[t] === p || g.mount[t] && (vis[t] || mem.mount[t])) return false;
+  if (!F.intent) return true; // synthetic adversary explicitly targets the capital
+  const eg = g.generals[op];
+  const known = eg >= 0 && vis[eg] ? eg : mem.eGen;
+  if (F.intent === 'genG') return known >= 0 ? known === t : !vis[t] && !(seen && seen[t]);
+  if (F.intent === 'gen') return known === t && (!vis[t] || g.owner[t] === op);
+  if (F.intent === 'city') return vis[t] ? g.cityMask[t] === 1 && g.owner[t] === EMPTY : !!mem.city[t] && !mem.eOwn[t];
+  return vis[t] ? g.owner[t] === op && (F.intent !== 'ecity' || !!g.cityMask[t]) : !!mem.eOwn[t];
+}
 function create(genome) {
   const o = GENE.fill(genome);
   const idleG = o.idleOrder[0] === 'gather';
@@ -35,7 +47,6 @@ function create(genome) {
   let viewOwner = -1, viewTurn = -2, viewState = null;
   let big = -1;
   const expandDist = new Int16Array(NT);
-  let expandGame = null, expandKey = -1, expandFree = -1, expandOwner = -1;
   const gatherDist = new Int16Array(NT);
   let gatherGame = null, gatherKey = -1, gatherRoot = -1, gatherOwner = -1;
   // 通用 BFS：pass 是 0/1 数组，maxD > 0 时只搜到这么远
@@ -267,7 +278,7 @@ function create(genome) {
         if (en[i] !== enemy || blk[i] !== blocked) inferRevision++;
         en[i] = enemy; blk[i] = blocked;
         ck[i] = (k === 1 || mci[i] === 1) && cm[i] === 1 ? 1 : 0;
-        nf[i] = oi === EMPTY && !obst[i] && arm[i] === 0 ? 1 : 0;
+        nf[i] = !obst[i] && (k ? oi === EMPTY && arm[i] === 0 : !meo[i]) ? 1 : 0;
         if (m && (big < 0 || arm[i] > arm[big] || (arm[i] === arm[big] && i < big))) big = i;
       }
       if (incremental && recheckBig) {
@@ -285,7 +296,7 @@ function create(genome) {
       if (view && !view.enemyCount && st.phase === 'open' && T < o.openWait && !(o.smartDefend && o.memThreat) && !o.beliefOn) return -1;
       // 城市的归属（自己眼里的）指纹：决定两张距离图要不要重算
       let hA = 0, hT = 0; const cities = g.cities;
-      for (let k = 0; k < cities.length; k++) { const c = cities[k]; if (c < 0 || c >= n) continue;
+      for (let k = 0; k < cities.length; k++) { const c = cities[k]; if (c < 0 || c >= n || !ck[c]) continue;
         const bA = !blk[c] && !(ck[c] && !mine[c] && !en[c]) ? 1 : 0, bT = !blk[c] && !(ck[c] && !mine[c]) ? 1 : 0;
         hA = (Math.imul(hA, 31) + c * 2 + bA) | 0; hT = (Math.imul(hT, 31) + c * 2 + bT) | 0; }
       let eGen = -1; if (g.generals[op] >= 0 && vis[g.generals[op]]) eGen = g.generals[op]; else if (mem.eGen >= 0) eGen = mem.eGen;
@@ -316,15 +327,53 @@ function create(genome) {
       }
       // 新规则（堡垒/看排行榜开着时）：王城要留 keepHome 兵，就只能“走一半”，一半都不够留就不动
       treeSkip = fort ? myGen : -1;
-      const newKeep = fort || o.lbGuard, genHalf = newKeep && keepHome > 1;
+      let nearEnemy = 0;
+      for (let d = 0; d < 4; d++) {
+        const i = nb[4 * myGen + d];
+        if (i >= 0 && vis[i] && own[i] === op) nearEnemy = Math.max(nearEnemy, arm[i] - 1);
+      }
+      keepHome = Math.max(keepHome, nearEnemy);
+      const newKeep = fort || o.lbGuard || nearEnemy > 1, genHalf = newKeep && keepHome > 1;
       const usable = (s) => s !== myGen ? arm[s] : !genHalf ? arm[s] - keepHome : (arm[s] - (arm[s] >> 1) >= keepHome ? arm[s] >> 1 : 0);
       const genMoveHalf = (c) => c === myGen && (genHalf || (!newKeep && keepHome > 0 && arm[c] - keepHome < arm[c] / 2));
+      function homeCanStrike(target) {
+        if ((T & 1) !== p || arm[myGen] - 1 <= arm[target]) return false;
+        for (let d = 0; d < 4; d++) {
+          const i = nb[4 * myGen + d];
+          if (i >= 0 && i !== target && vis[i] && own[i] === op && arm[i] > 2) return false;
+        }
+        return true;
+      }
       const homeRoot = fort && bigNG >= 0 ? bigNG : myGen, atkBig = fort && bigNG >= 0 && usable(myGen) < arm[bigNG] ? bigNG : big;
       // ---- 1. 能吃对方王城就吃 ----
       if (eGen >= 0 && vis[eGen]) {
         let pick = -1, pd = -1;
         for (let d = 0; d < 4; d++) { const s = nb[4 * eGen + d]; if (s >= 0 && mine[s] && arm[s] - 1 > arm[eGen] && (pick < 0 || arm[s] > arm[pick])) { pick = s; } }
         if (pick >= 0) { for (let d = 0; d < 4; d++) if (nb[4 * pick + d] === eGen) pd = d; return encD(W, pick, pd, false); }
+      }
+      // Immediate defense acts before strategic or phase moves. A tie holds.
+      if ((T & 1) === p) {
+        let top = 0, second = 0, enemy = -1, relief = -1, rd = -1;
+        for (let d = 0; d < 4; d++) {
+          const i = nb[4 * myGen + d]; if (i < 0) continue;
+          if (vis[i] && own[i] === op) {
+            const send = arm[i] - 1;
+            if (send > top) { second = top; top = send; enemy = i; }
+            else second = Math.max(second, send);
+          } else if (mine[i] && arm[i] > 1 && (relief < 0 || arm[i] > arm[relief])) {
+            relief = i; rd = d ^ 1;
+          }
+        }
+        if (enemy >= 0 && top > arm[myGen]) {
+          let worst = top, rescue = -1;
+          if (relief >= 0) { worst = top - (arm[relief] - 1); rescue = encD(W, relief, rd, false); }
+          for (let d = 0; d < 4; d++) {
+            const i = nb[4 * enemy + d]; if (i < 0 || i === myGen || !mine[i] || arm[i] <= 1) continue;
+            const left = Math.max(second, top - (arm[i] - 1));
+            if (left < worst) { worst = left; rescue = encD(W, i, d ^ 1, false); }
+          }
+          if (rescue >= 0 && worst <= arm[myGen]) { st.kp = null; st.chain = -1; return rescue; }
+        }
       }
       // ---- 2. 守家：从王城出发的距离图（城市归属没变就复用）----
       if (st.aKey !== hA || st.aN !== n) {
@@ -355,10 +404,10 @@ function create(genome) {
         st.prevE = cur;
         if (tc >= 0) {
           threatCell = tc; threat = tNeed;
-          if (td === 1 && arm[myGen] - 1 > arm[tc]) { for (let d = 0; d < 4; d++) if (nb[4 * myGen + d] === tc) return encD(W, myGen, d, false); }
+          if (td === 1 && homeCanStrike(tc)) { for (let d = 0; d < 4; d++) if (nb[4 * myGen + d] === tc) return encD(W, myGen, d, false); }
           // 先看能不能在路上拦住（有兵比它多、离它近的格）
           tree(g, p, myGen, arm, T, view);
-          const budget = td - 1;
+          const budget = td - 1 + Number(((T + td - 1) & 1) === p);
           if (budget > 0) {
             const pl = knapPlan(myGen, budget, 0, -1, arm);
             st.kp = null;   // 打断普通集兵计划
@@ -385,7 +434,7 @@ function create(genome) {
           // The side moving first alternates each tick. Consider a same-tick
           // reinforcement only if our move will actually be applied first.
           const deadline = arrival - 1 + (((T + arrival - 1) & 1) === p ? 1 : 0);
-          if (arrival === 1 && (T & 1) === p && arm[myGen] - 1 > arm[enemy]) {
+          if (arrival === 1 && homeCanStrike(enemy)) {
             for (let d = 0; d < 4; d++) if (nb[4 * myGen + d] === enemy) return encD(W, myGen, d, false);
           }
           if (deadline > 0) {
@@ -412,13 +461,13 @@ function create(genome) {
         let worst = -1, wNeed = 0, wD = 0;
         for (let i = 0; i < n; i++) {
           let a; if (vis[i]) { if (own[i] !== op) continue; a = arm[i]; } else if (o.memThreat && meo[i]) a = mea[i]; else continue;
-          if (a <= 2 || i === g.generals[op] || i === mem.eGen) continue; const d = DA[i]; if (d <= 0 || d > 2 * o.defendRange + 4) continue;   // 对方王城本身不算（通常不动）
+          if (a <= 2 || i === eGen) continue; const d = DA[i]; if (d <= 0 || d > 2 * o.defendRange + 4) continue;   // 对方王城本身不算（通常不动）
           const need = (a - d) + o.defBuffer - (arm[myGen] + (d >> 1));
           if (need > 0 && (worst < 0 || need / d > wNeed / wD)) { worst = i; wNeed = need; wD = d; }
         }
         if (worst >= 0) {
           const d = wD;
-          if (d === 1 && vis[worst] && arm[myGen] - 1 > arm[worst]) { for (let k = 0; k < 4; k++) if (nb[4 * myGen + k] === worst) return encD(W, myGen, k, false); }
+          if (d === 1 && vis[worst] && homeCanStrike(worst)) { for (let k = 0; k < 4; k++) if (nb[4 * myGen + k] === worst) return encD(W, myGen, k, false); }
           tree(g, p, myGen, arm, T, view);
           // 再等一步还来得及吗？来不及（或已经很近）就现在开始回防
           let best = -1, bv = 0, bestLate = 0;
@@ -426,7 +475,7 @@ function create(genome) {
           if (d <= 3 || bestLate < wNeed) {
             threatCell = worst; threat = wNeed;
             if (o.interceptOn && vis[worst]) {
-              for (let i = 0; i < n; i++) pm[i] = mine[i] || i === worst || (!blk[i] && !(ck[i] && !mine[i] && !en[i]) && own[i] === EMPTY && arm[i] === 0) ? 1 : 0;
+              for (let i = 0; i < n; i++) pm[i] = mine[i] || i === worst || nf[i] ? 1 : 0;
               bfs1(n, worst, pm, dC, 0);
               let s0 = -1, sb = -Infinity;
               for (let s = 0; s < n; s++) if (mine[s] && s !== myGen && dC[s] > 0 && dC[s] < d && arm[s] >= Math.max(o.interceptMin, 2) && arm[s] - dC[s] > arm[worst]) { const sc = arm[s] - dC[s] * 2; if (sc > sb) { sb = sc; s0 = s; } }
@@ -449,17 +498,16 @@ function create(genome) {
           if (t > threat || (t === threat && i < threatCell)) { threat = t; threatCell = i; }
         }
         if (threatCell >= 0) {
-          if (DA[threatCell] === 1 && arm[myGen] - 1 > arm[threatCell]) { for (let d = 0; d < 4; d++) if (nb[4 * myGen + d] === threatCell) return encD(W, myGen, d, false); }
           if (threat >= arm[myGen] - o.defendMargin) {
             if (o.interceptOn) {
-              for (let i = 0; i < n; i++) pm[i] = mine[i] || i === threatCell || (!blk[i] && !(ck[i] && !mine[i] && !en[i]) && own[i] === EMPTY && arm[i] === 0) ? 1 : 0;
+              for (let i = 0; i < n; i++) pm[i] = mine[i] || i === threatCell || nf[i] ? 1 : 0;
               bfs1(n, threatCell, pm, dC, 0);
               let s0 = -1, sb = -Infinity;
               for (let s = 0; s < n; s++) if (mine[s] && s !== myGen && dC[s] > 0 && arm[s] >= Math.max(o.interceptMin, 2) && arm[s] - dC[s] > arm[threatCell]) { const sc = arm[s] - dC[s] * 2; if (sc > sb) { sb = sc; s0 = s; } }
               if (s0 >= 0) { const d = stepDown(s0, dC, 1); if (d >= 0) return encD(W, s0, d, false); }
             }
             st.phase = 'defend'; st.phaseAt = T; st.root = myGen;
-          }
+          } else { threatCell = -1; threat = 0; }
         }
       }
       if (threatCell < 0 && st.phase === 'defend' && T - st.phaseAt > o.defendHold) { st.phase = 'gather'; st.phaseAt = T; }
@@ -483,30 +531,27 @@ function create(genome) {
             let free = 0; const b = 4 * v; for (let e = 0; e < 4; e++) { const w = nb[b + e]; if (w >= 0 && nf[w]) free++; }
             const sc = us * eAW + free * eFW + (DA[v] >= 0 ? DA[v] * eDW : 0) + (DA[v] >= 0 && DA[v] <= o.ringR ? o.ringW : 0) + rng() * 0.05; if (sc > score) { score = sc; bs = s; bd = d; } }
         }
-        if (bs >= 0) return encD(W, bs, bd, false);
-        if (!view || expandGame !== g || expandOwner !== p || expandKey !== view.ownVersion || expandFree !== view.freeVersion) {
+        if (bs >= 0) return encD(W, bs, bd, genMoveHalf(bs));
+        { // Known free cells can change with visibility even if actual ownership does not.
           let ns = 0;
           for (let i = 0; i < n; i++) {
             if (nf[i]) srcs[ns++] = i;
             pm[i] = mine[i] || nf[i] ? 1 : 0;
           }
           bfs(n, srcs, ns, pm, expandDist, 0);
-          if (view) {
-            expandGame = g; expandOwner = p; expandKey = view.ownVersion; expandFree = view.freeVersion;
-          }
         }
         let s0 = -1;
         for (let s = 0; s < n; s++) if (mine[s] && usable(s) >= 2 && expandDist[s] > 0 && (s0 < 0 || arm[s] > arm[s0])) s0 = s;
         if (s0 < 0) return -1;
         const d = stepDown(s0, expandDist, 1);
-        return d >= 0 ? encD(W, s0, d, false) : -1;
+        return d >= 0 ? encD(W, s0, d, genMoveHalf(s0)) : -1;
       }
       function gatherMove(rootCell) {
         if (o.knapGather) {
           // 接着执行上一批计划；计划里的格不再是自己的/没兵了，或者根变了，就重新规划
           let pl = st.kp;
           while (pl && st.kpi < pl.length) { const c = pl[st.kpi];
-            if (mine[c] && arm[c] > 1 && mine[st.kpar[st.kpi]] && st.kRoot === rootCell) break; st.kpi++; }
+            if (mine[c] && usable(c) >= 2 && mine[st.kpar[st.kpi]] && st.kRoot === rootCell) break; st.kpi++; }
           if (!pl || st.kpi >= pl.length || st.kRoot !== rootCell) {
             tree(g, p, rootCell, arm, T, view);
             const budget = Math.max(1, Math.round(o.knapBase + o.knapSlope * T / 50));
@@ -515,12 +560,13 @@ function create(genome) {
             if (!pl.length) { st.kp = null; return -1; }
           }
           const c = pl[st.kpi], nx = st.kpar[st.kpi]; st.kpi++;
+          if (!mine[c] || !mine[nx] || usable(c) < 2) { st.kp = null; return -1; }
           for (let k = 0; k < 4; k++) if (nb[4 * c + k] === nx) return encD(W, c, k, genMoveHalf(c));
           st.kp = null; return -1;
         }
         if (o.chainGather) {
           tree(g, p, rootCell, arm, T, view);
-          let c = st.chainRoot === rootCell && st.chain >= 0 && mine[st.chain] && arm[st.chain] > 1 && dG[st.chain] > 0 ? st.chain : -1;
+          let c = st.chainRoot === rootCell && st.chain >= 0 && mine[st.chain] && usable(st.chain) >= 2 && dG[st.chain] > 0 ? st.chain : -1;
           if (c < 0) { let sb = 0; const lam = o.gatherLam;
             for (let k = 1; k < treeLen; k++) { const s = ord[k]; if (arm[s] < 2 || (s === myGen && usable(s) < 2)) continue; const sc = pv[s] - lam * dG[s]; if (sc > sb) { sb = sc; c = s; } } }
           if (c < 0) return -1;
@@ -538,9 +584,10 @@ function create(genome) {
         for (let s = 0; s < n; s++) if (mine[s] && s !== rootCell && usable(s) >= 2 && gatherDist[s] > 0) { const sc = (arm[s] - 1) + gatherDist[s] * gw; if (sc > score) { score = sc; bs = s; } }
         if (bs < 0) return -1;
         const d = stepDown(bs, gatherDist, 2);
-        return d >= 0 ? encD(W, bs, d, false) : -1;
+        return d >= 0 ? encD(W, bs, d, genMoveHalf(bs)) : -1;
       }
       function idle(rootCell) { let a = idleG ? gatherMove(rootCell) : expandMove(2); if (a >= 0) return a; a = idleG ? expandMove(2) : gatherMove(rootCell); return a >= 0 ? a : -1; }
+      let rejectedFrom = -1, rejectedTo = -1;
       function attackMove(stack, target) {
         // 从目标出发的距离图（目标没换、城市归属没变就复用）
         if (st.tTgt !== target || st.tKey !== hT || st.tN !== n) {
@@ -569,20 +616,49 @@ function create(genome) {
             if (candidateRisk < risk) { risk = candidateRisk; d = k; }
           }
         }
-        return d < 0 ? -1 : encD(W, stack, d, half);
+        if (d < 0) return -1;
+        const next = nb[4 * stack + d];
+        if (stack === rejectedFrom && next === rejectedTo) return -1;
+        if (next >= 0 && vis[next] && own[next] === EMPTY && ck[next] && soldiers - 1 <= arm[next]) return -1;
+        return encD(W, stack, d, half);
       }
       // ---- gen6：MCTS 下的指令 ----
       const F = st.force;
-      if (F && T < F.until && threatCell < 0) {
+      if (F && (T >= F.until || !validForce(F, g, p, mem, seen, vis))) st.force = null;
+      if (st.force && threatCell < 0) {
         if (F.k === 'expand') { const a = expandMove(2); if (a >= 0) return a; }
         else if (F.k === 'gather') { const a = gatherMove(homeRoot); if (a >= 0) return a; }
         else if (F.k === 'defend') { const a = gatherMove(myGen); if (a >= 0) return a; }
-        else if (F.k === 'attack' && F.t >= 0 && F.t < n && own[F.t] !== p) {
-          const stack = F.s >= 0 && own[F.s] === p && usable(F.s) > 2 ? F.s : atkBig;
-          if (stack >= 0 && usable(stack) > 2) {
+        else if (F.k === 'attack') {
+          function route(stack) {
+            if (stack < 0 || stack >= n || !mine[stack] || usable(stack) <= 2) return -1;
             const a = attackMove(stack, F.t);
-            if (a >= 0) { const t2 = (a / 8) | 0, dir = (a & 7) >> 1; F.s = (((t2 / P) | 0) + GIO.DR[dir]) * W + (t2 % P) + GIO.DC[dir]; return a; }
+            if (a < 0) return -1;
+            const dst = nb[4 * stack + ((a & 7) >> 1)];
+            const send = a & 1 ? arm[stack] >> 1 : arm[stack] - 1;
+            if (dst === F.prev || dst < 0) return -1;
+            if (vis[dst] && !mine[dst] && send <= arm[dst]) {
+              if (F.intent && rejectedFrom < 0) { rejectedFrom = stack; rejectedTo = dst; }
+              return -1;
+            }
+            return a;
           }
+          let source = F.s >= 0 ? F.s : atkBig, a = route(source);
+          if (F.s < 0 && a < 0 && F.intent) {
+            // Fresh directives may use a nearby movable stack, not a reserved capital.
+            let best = Infinity;
+            const owned = view && view.owned, count = owned ? view.ownedCount : n;
+            for (let j = 0; j < count; j++) {
+              const i = owned ? owned[j] : j;
+              if (i === source || !mine[i] || usable(i) <= 2) continue;
+              const d = Math.abs(((i / W) | 0) - ((F.t / W) | 0)) + Math.abs(i % W - F.t % W);
+              const rank = d - Math.min(arm[i], 100) * 0.001;
+              if (rank >= best) continue;
+              const move = route(i); if (move >= 0) { a = move; source = i; best = rank; }
+            }
+          }
+          if (a >= 0) { F.prev = source; F.s = nb[4 * source + ((a & 7) >> 1)]; return a; }
+          st.force = null;
         }
       }
       // ---- 3. 阶段 ----
@@ -673,10 +749,11 @@ function create(genome) {
         let stack = st.lastStack >= 0 && own[st.lastStack] === p && usable(st.lastStack) > 1 ? st.lastStack : atkBig;
         if (stack < 0 || usable(stack) <= 2) { st.phase = 'gather'; st.phaseAt = T; st.root = homeRoot; const a = gatherMove(homeRoot); return a >= 0 ? a : expandMove(2); }
         let tgt = target;
-        if (st.cityT >= 0 && !(bad[st.cityT] <= T && vis[st.cityT] && own[st.cityT] === EMPTY && arm[stack] > arm[st.cityT] + 1)) st.cityT = -1;
+        const available = genMoveHalf(stack) || (stack === myGen && threatCell >= 0 && o.halfAtHome) ? (arm[stack] >> 1) + 1 : arm[stack];
+        if (st.cityT >= 0 && !(bad[st.cityT] <= T && vis[st.cityT] && own[st.cityT] === EMPTY && available > arm[st.cityT] + 1)) st.cityT = -1;
         if (st.cityT < 0 && threatCell < 0 && o.cityRange > 0) {
           let cBest = -1, candidateCount = 0, bestValue = Infinity;
-          const as = arm[stack], row = (stack / W) | 0, col = stack - row * W;
+          const as = available, row = (stack / W) | 0, col = stack - row * W;
           for (let k = 0; k < cities.length; k++) {
             const i = cities[k];
             if (!vis[i] || !ck[i] || own[i] !== EMPTY || bad[i] > T) continue;
@@ -686,7 +763,7 @@ function create(genome) {
                 (!o.cityROI || Number.isFinite(cityValue(lowerBound, arm[i], T, i)))) srcs[candidateCount++] = i;
           }
           if (candidateCount) {
-            for (let i = 0; i < n; i++) pm[i] = !blk[i] && (!ck[i] || own[i] === EMPTY || mine[i]) ? 1 : 0;
+            for (let i = 0; i < n; i++) pm[i] = !blk[i] && (!ck[i] || !en[i] || mine[i]) ? 1 : 0;
             bfs1(n, stack, pm, dB, o.cityRange);
             for (let k = 0; k < candidateCount; k++) {
               const i = srcs[k], d = dB[i];
@@ -714,6 +791,7 @@ function create(genome) {
   };
 }
 
-const MBOT = { create };
+const MBOT = { create, validForce };
 if (typeof module !== 'undefined' && module.exports) module.exports = MBOT; else root.MBOT = MBOT;
 })(typeof self !== 'undefined' ? self : this);
+

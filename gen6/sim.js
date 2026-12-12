@@ -120,3 +120,4 @@ function transformRec(R, k) {
 const GIO = { P, NT, EMPTY, MOUNTAIN, DR, DC, prepare, Game, computeVis, newMem, updateMemF, decodeAction, transformRec };
 if (typeof module !== 'undefined' && module.exports) module.exports = GIO; else root.GIO = GIO;
 })(typeof self !== 'undefined' ? self : this);
+

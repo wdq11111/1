@@ -195,3 +195,4 @@ function job(j, maps) { const m = maps[j.map % maps.length]; let s = 0, t = 0;
 const MATCH = { MAXT, mapRec, play, job, makeBot, MatchJournal, rng32 };
 if (typeof module !== 'undefined' && module.exports) module.exports = MATCH; else root.MATCH = MATCH;
 })(typeof self !== 'undefined' ? self : this);
+
