@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)">
+<title>将军 AI · gen6 搜索擂台</title>
+<style>
+:root { --bg: #f6f6f4; --card: #fff; --line: rgba(0,0,0,.08); --ink: #18181a; --mut: #74747a; --soft: #efefec; --btn: #18181a; --btnInk: #fff;
+  --red: #e5484d; --blue: #3e63dd; --good: #2f9e6b; --bad: #d64545; --r: 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif; color: var(--ink); background: var(--bg); -webkit-text-size-adjust: 100%; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111113; --card: #1a1a1d; --line: rgba(255,255,255,.08); --ink: #ededee; --mut: #9a9aa0; --soft: #232327; --btn: #ededee; --btnInk: #111113; } }
+* { box-sizing: border-box; } body { margin: 0; }
+.wrap { max-width: 1280px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px 40px; }
+header { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+header h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+.ver { font-size: 12px; color: var(--mut); border: 1px solid var(--line); border-radius: 99px; padding: 2px 8px; }
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 20px; margin-bottom: 14px; }
+.label { font-size: 13px; color: var(--mut); }
+.btn { appearance: none; border: 0; border-radius: 12px; background: var(--btn); color: var(--btnInk); font: inherit; font-size: 17px; font-weight: 600; padding: 14px 28px; cursor: pointer; }
+.btn:disabled { opacity: .4; cursor: default; }
+.btn.ghost { background: var(--soft); color: var(--ink); font-weight: 500; font-size: 14px; padding: 9px 14px; border-radius: 10px; text-decoration: none; display: inline-block; }
+.hero { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.hero .grow { flex: 1; min-width: 160px; }
+.hero .big { font-size: 15px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.seg { display: inline-flex; background: var(--soft); border-radius: 10px; padding: 3px; }
+.seg button { border: 0; background: none; color: var(--mut); font: inherit; font-size: 14px; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.seg button.on { background: var(--card); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.verdict { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 4px 0 2px; }
+.verdict.good { color: var(--good); } .verdict.bad { color: var(--bad); }
+.note { font-size: 13px; color: var(--mut); line-height: 1.6; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 16px; }
+.stat .v { font-size: 22px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.stat .s { font-size: 12px; color: var(--mut); margin-top: 2px; }
+table.lv { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+table.lv th { font-weight: 400; color: var(--mut); font-size: 12px; text-align: right; padding: 4px 0; }
+table.lv td { padding: 8px 0; border-top: 1px solid var(--line); text-align: right; }
+table.lv th:first-child, table.lv td:first-child { text-align: left; }
+table.lv tr.cur td { font-weight: 600; }
+.board { width: 100%; aspect-ratio: 1; display: block; margin-top: 12px; border-radius: 10px; background: var(--soft); touch-action: manipulation; }
+.tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; color: var(--mut); font-variant-numeric: tabular-nums; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 99px; margin-right: 5px; }
+.dir { margin-top: 12px; padding: 10px 12px; background: var(--soft); border-radius: 10px; font-size: 14px; min-height: 40px; }
+.dir b { font-weight: 600; }
+.bar { height: 6px; background: var(--soft); border-radius: 99px; overflow: hidden; margin-top: 12px; }
+.bar > i { display: block; height: 100%; width: 0; background: var(--ink); border-radius: 99px; }
+.hide { display: none !important; }
+footer { font-size: 12px; color: var(--mut); line-height: 1.7; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><h1>将军 AI · gen6 搜索擂台</h1><span class="ver" id="ver"></span></header>
+
+  <div class="cols">
+    <!-- 左：观看 -->
+    <div>
+      <div class="card">
+        <div class="row" style="color:var(--ink)"><span class="label"><span class="dot" style="background:var(--red)"></span>搜索 bot <span class="dot" style="background:var(--blue);margin-left:8px"></span>gen5 冠军</span><span id="wInfo"></span></div>
+        <canvas class="board" id="board"></canvas>
+        <div class="dir" id="dir">准备中…</div>
+        <div class="tools">
+          <button class="btn ghost" id="wNew">换一局</button>
+          <button class="btn ghost" id="wPlay">暂停</button>
+          <div class="seg" id="wSpeed"><button data-s="1">1×</button><button data-s="4" class="on">4×</button><button data-s="16">16×</button></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="tools" style="margin-top:0">
+          <button class="btn ghost" id="exp" disabled>导出 MP4</button>
+          <a class="btn ghost hide" id="dl">下载</a>
+          <button class="btn ghost hide" id="share">分享</button>
+        </div>
+        <div class="bar hide" id="expBarW"><i id="expBar"></i></div>
+        <div class="note" id="expInfo" style="margin-top:10px">把正在看的这一局导出成 4K 60 帧视频，按当前倍速出片。</div>
+      </div>
+    </div>
+
+    <!-- 右：对战与战绩 -->
+    <div>
+      <div class="card">
+        <div class="hero">
+          <div class="grow">
+            <div class="label">搜索 bot 对 gen5 冠军</div>
+            <div class="big" id="phase">还没开始</div>
+          </div>
+          <button class="btn" id="go">开始对战</button>
+        </div>
+        <div style="margin-top:16px">
+          <div class="label" style="margin-bottom:6px">思考量（每步推演次数）</div>
+          <div class="seg" id="lvSeg"><button data-b="50">50</button><button data-b="100" class="on">100</button><button data-b="200">200</button><button data-b="400">400</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="label">它比 gen5 冠军强吗（当前这一档）</div>
+        <div class="verdict" id="verdict">还没开始</div>
+        <div class="note" id="vnote">点“开始对战”。每一局都换地图、两边各坐一次。</div>
+        <div class="grid">
+          <div class="stat"><div class="label">局数</div><div class="v" id="sN">0</div><div class="s" id="sWDL">胜 0 · 平 0 · 负 0</div></div>
+          <div class="stat"><div class="label">得分率</div><div class="v" id="sP">–</div><div class="s" id="sCI">95% 区间 –</div></div>
+          <div class="stat"><div class="label">平均每局</div><div class="v" id="sSec">–</div><div class="s" id="sSpeed">&nbsp;</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="label">各档对比</div>
+        <table class="lv"><thead><tr><th>每步推演</th><th>局数</th><th>得分率</th><th>95% 区间</th><th>每局</th></tr></thead><tbody id="lvBody"></tbody></table>
+        <div class="tools"><button class="btn ghost" id="reset">清空战绩</button></div>
+        <p class="note" style="margin:12px 0 0">战绩自动存在这台 iPad 的浏览器里，刷新也在；每一档分开记。跑的时候请让页面留在前台。</p>
+      </div>
+    </div>
+  </div>
+
+  <footer>地图来自 Hugging Face strakammm/generals_io_replays（Apache-2.0）里的真实 1v1 对局。MCTS 推演时假设对手就是 gen5 冠军，所以它对 gen5 冠军的胜率会比对陌生对手偏高。</footer>
+</div>
+<script src="sim.js?v=6.0.0"></script>
+<script src="app.js?v=6.0.0"></script>
+</body>
+</html>
