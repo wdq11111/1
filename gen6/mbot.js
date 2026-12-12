@@ -41,6 +41,7 @@ function create(genome) {
   // 工作数组
   const vis0 = new Uint8Array(NT), mine = new Uint8Array(NT), en = new Uint8Array(NT), ea = new Int32Array(NT);
   const blk = new Uint8Array(NT), ck = new Uint8Array(NT), pm = new Uint8Array(NT), nf = new Uint8Array(NT);
+  const detDist = new Int16Array(NT), detNeed = new Int32Array(NT), detQueue = new Int16Array(NT);
   const dA = new Int16Array(NT), dB = new Int16Array(NT), dC = new Int16Array(NT), dT = new Int16Array(NT), q = new Int16Array(NT), srcs = new Int16Array(NT);
   let nb = null;
   let seenGame = null;
@@ -116,14 +117,19 @@ function create(genome) {
 
   // Track a visible mobile stack. When it vanishes, rank adjacent fog cells
   // using fresh captures and its last heading. Probabilities decay into fog.
-  function updateBelief(st, g, vis, enemyGeneral) {
+  function updateBelief(st, g, vis, enemyGeneral, active) {
     const T = g.turn;
     let observed = -1, observedArmy = o.beliefMin - 1, fresh = -1;
-    for (let i = 0; i < g.n; i++) {
+    if (active) for (let k = 0; k < active.count; k++) {
+      const i = active.changed[k];
+      if (vis[i] && !en[i]) st.enemySeen[i] = 0;
+    }
+    for (let k = 0, count = active ? active.enemyCount : g.n; k < count; k++) {
+      const i = active ? active.enemyCells[k] : k;
       if (!vis[i]) continue;
       if (!en[i] || i === enemyGeneral) { st.enemySeen[i] = 0; continue; }
-      if (ea[i] > observedArmy) { observed = i; observedArmy = ea[i]; }
-      if (!st.enemySeen[i] && st.contact >= 0) {
+      if (ea[i] > observedArmy || ea[i] === observedArmy && observed >= 0 && i < observed) { observed = i; observedArmy = ea[i]; }
+      if (!st.enemySeen[i] && st.contact >= 0 && i > fresh) {
         for (let d = 0; d < 4; d++) if (nb[4 * st.contact + d] === i) fresh = i;
       }
       st.enemySeen[i] = 1;
@@ -304,7 +310,7 @@ function create(genome) {
       beliefCount = 0;
       if (o.beliefOn) {
         if (!st.enemySeen) st.enemySeen = new Uint8Array(n);
-        updateBelief(st, g, vis, eGen);
+        updateBelief(st, g, vis, eGen, incremental ? view : null);
       }
       // ---- gen5：排行榜。对方总兵力、总格数是公开的；减去眼里看到的，就是迷雾里的兵（每格至少 1）----
       let hidden = 0;
@@ -622,6 +628,41 @@ function create(genome) {
         if (next >= 0 && vis[next] && own[next] === EMPTY && ck[next] && soldiers - 1 <= arm[next]) return -1;
         return encD(W, stack, d, half);
       }
+      // Reroute only when the committed route is blocked or reversing.
+      // One bounded reverse search uses visible/memorized obstacles, not hidden armies.
+      let detourAttempts = 0;
+      function safeDetour(stack, target, previous, blocked) {
+        const half = genMoveHalf(stack);
+        const send = half ? arm[stack] >> 1 : arm[stack] - 1;
+        const cap = Math.min(8, st.force.until - T);
+        if (cap < 2 || target === blocked || target === previous || send < 2) return -1;
+        if (detourAttempts++ >= 2) return -1;
+        detDist.fill(-1, 0, n);
+        const defense = i => mine[i] ? 0 : vis[i] ? arm[i] : en[i] ? ea[i] : 0;
+        detDist[target] = 0; detNeed[target] = 1; detQueue[0] = target;
+        let tail = 1;
+        for (let front = 0; front < tail; front++) {
+          const u = detQueue[front], dist = detDist[u];
+          if (dist >= cap - 1) continue;
+          const req = detNeed[u] + defense(u) + 1;
+          for (let k = 0; k < 4; k++) {
+            const v = nb[4 * u + k];
+            if (v < 0 || v === stack || v === previous || v === blocked || blk[v] || ck[v] && !mine[v] || detDist[v] >= 0 && detDist[v] !== dist + 1) continue;
+            if (detDist[v] < 0) { detDist[v] = dist + 1; detNeed[v] = req; detQueue[tail++] = v; }
+            else if (req < detNeed[v]) detNeed[v] = req;
+          }
+        }
+        let chosen = -1, steps = Infinity, slack = -1;
+        for (let k = 0; k < 4; k++) {
+          const v = nb[4 * stack + k];
+          if (v < 0 || detDist[v] < 0) continue;
+          const arriving = send + (mine[v] ? arm[v] : -defense(v));
+          if (arriving < detNeed[v]) continue;
+          const surplus = arriving - detNeed[v];
+          if (detDist[v] < steps || detDist[v] === steps && surplus > slack) { chosen = k; steps = detDist[v]; slack = surplus; }
+        }
+        return chosen < 0 ? -1 : encD(W, stack, chosen, half);
+      }
       // ---- gen6：MCTS 下的指令 ----
       const F = st.force;
       if (F && (T >= F.until || !validForce(F, g, p, mem, seen, vis))) st.force = null;
@@ -633,13 +674,17 @@ function create(genome) {
           function route(stack) {
             if (stack < 0 || stack >= n || !mine[stack] || usable(stack) <= 2) return -1;
             const a = attackMove(stack, F.t);
-            if (a < 0) return -1;
+            if (a < 0) return F.intent ? safeDetour(stack, F.t, F.prev, -1) : -1;
             const dst = nb[4 * stack + ((a & 7) >> 1)];
             const send = a & 1 ? arm[stack] >> 1 : arm[stack] - 1;
-            if (dst === F.prev || dst < 0) return -1;
+            if (dst < 0) return -1;
+            if (dst === F.prev) {
+              if (rejectedFrom < 0) { rejectedFrom = stack; rejectedTo = dst; }
+              return F.intent ? safeDetour(stack, F.t, F.prev, -1) : -1;
+            }
             if (vis[dst] && !mine[dst] && send <= arm[dst]) {
               if (F.intent && rejectedFrom < 0) { rejectedFrom = stack; rejectedTo = dst; }
-              return -1;
+              return F.intent ? safeDetour(stack, F.t, F.prev, dst) : -1;
             }
             return a;
           }

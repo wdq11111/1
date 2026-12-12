@@ -3,7 +3,7 @@ const fs = require('node:fs'), vm = require('node:vm'), { createRequire } = requ
 const path = require('node:path'), local = createRequire(path.join(__dirname,'..','mcts.js'));
 const GIO = local('./sim.js'), MBOT = local('./mbot.js'), GENE = local('./gbot.js'), MATCH = local('./match.js');
 const comp = { exports:{} };
-const src = fs.readFileSync(path.join(__dirname,'..','mcts.js'),'utf8').replace('isBot: true, isMcts: true, budget,','isBot: true, isMcts: true, budget, probe: { knowledge, determinize, candidates },');
+const src = fs.readFileSync(path.join(__dirname,'..','mcts.js'),'utf8').replace('isBot: true, isMcts: true, budget,','isBot: true, isMcts: true, budget, probe: { knowledge, determinize, candidates, danger },');
 vm.runInNewContext(src,{module:comp,require:local,structuredClone});
 const M = comp.exports;
 function pos(w,h,gens,t,tiles=[],cities=[],cityArmies=[],mountains=[]) {
@@ -96,5 +96,52 @@ test('capital does not open itself to a second adjacent attacker',()=>{
   if(move) z.g.move(0,...move);
   z.g.move(1,11,6,0);
   assert.equal(z.g.owner[6],0);
+});
+test('after a blocked direct route, detour preserves the stack and reaches the city',()=>{
+  const z=pos(10,3,[0,9],100,[[0,0,60],[9,1,60],[16,0,50],[28,0,1],[17,1,55]],[18],[40]);
+  const b=MBOT.create(GENE.seed5()), st={...b.newState(),phase:'attack',lastStack:16,
+    force:{k:'attack',intent:'city',t:18,s:16,until:115}}, path=[];
+  for(let step=0;step<4;step++){
+    const m=decode(b.act(st,z.g,0,z.mem(0),()=>0),10);
+    assert.ok(m && st.force && m[1]!==17 && !path.includes(m[1]));
+    if(step) assert.equal(path.at(-1),m[0]);
+    assert.ok(z.g.move(0,...m)); path.push(m[1]); z.g.tick(); z.j.sync(z.g);
+  }
+  assert.equal(z.g.owner[18],0); assert.ok(z.g.army[18]>=6); console.log('DETOUR',path.join('→'));
+});
+test('capital threat accounts for walls, intervening defenders, ties and merges',()=>{
+  const b=M.create(), dd=b.probe.danger;
+  const wall=pos(5,3,[6,14],24,[[6,0,5],[8,1,20]],[],[],[2,7,12]);
+  assert.equal(dd(wall.g,0),0);
+  const guarded=pos(5,3,[6,14],24,[[6,0,5],[7,0,5],[8,1,10]]);
+  assert.equal(dd(guarded.g,0),0);
+  const merged=pos(5,3,[6,14],24,[[6,0,5],[7,1,5],[8,1,7]]);
+  assert.ok(dd(merged.g,0)>.3);
+  const tie=pos(5,3,[6,14],24,[[6,0,5],[7,1,6]]);
+  const beat=pos(5,3,[6,14],24,[[6,0,5],[7,1,7]]);
+  assert.equal(dd(tie.g,0),0); assert.ok(dd(beat.g,0)>0);
+});
+test('search ignores a duplicate own-capital rally direction',()=>{
+  const z=pos(10,3,[0,29],64,[[0,0,40],[1,0,8],[17,0,25],[18,1,5]],[18],[5]);
+  const b=M.create({budget:100}), s=b.newState(), mem=z.mem(0);
+  const C=b.probe.candidates(s,z.g,0,mem,b.probe.knowledge(s,z.g,0,mem));
+  assert.equal(C.filter(c=>c.k==='gather'||c.k==='defend').length,1);
+});
+test('strict first-move capital win bypasses search, a tie or second move does not',()=>{
+  for(const [army,tick,wins] of [[7,24,true],[6,24,false],[7,25,false]]){
+    const x=pos(5,3,[6,7],tick,[[6,0,army],[7,1,5]]);
+    const b=M.create({budget:16,horizon:2}), st=b.newState();
+    const m=decode(b.act(st,x.g,0,x.mem(0),MATCH.rng32(42)),5);
+    assert.equal(st.last.n===0,wins);
+    if(wins){assert.deepEqual(m,[6,7,0]);x.g.move(0,...m);assert.equal(x.g.winner(),0);}
+  }
+});
+test('city candidate uses a nearby army with exactly enough to capture',()=>{
+  const z=pos(10,3,[0,29],164,[[0,0,25],[29,1,25],[15,0,42]],[16],[40]);
+  const b=M.create(), s=b.newState(), mem=z.mem(0);
+  const c=b.probe.candidates(s,z.g,0,mem,b.probe.knowledge(s,z.g,0,mem)).find(c=>c.t===16);
+  assert.equal(c.k,'city'); assert.equal(c.force.s,15);
+  const m=act(z,0,{phase:'attack',force:{...c.force}});
+  assert.deepEqual(m,[15,16,0]);z.g.move(0,...m);assert.equal(z.g.owner[16],0);
 });
 console.log(count,'targeted cases; no full matches.');

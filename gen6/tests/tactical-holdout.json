@@ -1,0 +1,140 @@
+{
+  "improved": 0,
+  "same": 6,
+  "worse": 0,
+  "skipped": 2,
+  "cases": [
+    {
+      "i": 331,
+      "s": 0,
+      "t": 24,
+      "p": 0,
+      "old": {
+        "start": 0,
+        "t": 34,
+        "win": 0,
+        "king": true,
+        "delta": -1,
+        "elapsed": 96.12
+      },
+      "next": {
+        "start": 0,
+        "t": 34,
+        "win": 0,
+        "king": true,
+        "delta": -1,
+        "elapsed": 98.78
+      }
+    },
+    {
+      "i": 331,
+      "s": 0,
+      "t": 24,
+      "p": 1,
+      "old": {
+        "start": 0,
+        "t": 34,
+        "win": 0,
+        "king": true,
+        "delta": 0,
+        "elapsed": 61.41
+      },
+      "next": {
+        "start": 0,
+        "t": 34,
+        "win": 0,
+        "king": true,
+        "delta": 0,
+        "elapsed": 52.74
+      }
+    },
+    {
+      "i": 877,
+      "s": 1,
+      "t": 94,
+      "p": 0,
+      "old": {
+        "start": 3,
+        "t": 104,
+        "win": 0,
+        "king": true,
+        "delta": 1,
+        "elapsed": 112.44
+      },
+      "next": {
+        "start": 3,
+        "t": 104,
+        "win": 0,
+        "king": true,
+        "delta": 1,
+        "elapsed": 114.13
+      }
+    },
+    {
+      "i": 877,
+      "s": 1,
+      "t": 94,
+      "p": 1,
+      "old": {
+        "start": -3,
+        "t": 104,
+        "win": 0,
+        "king": true,
+        "delta": 7,
+        "elapsed": 101.77
+      },
+      "next": {
+        "start": -3,
+        "t": 104,
+        "win": 0,
+        "king": true,
+        "delta": 7,
+        "elapsed": 79.58
+      }
+    },
+    {
+      "i": 1931,
+      "s": 7,
+      "t": 214,
+      "p": 0,
+      "old": {
+        "start": -50,
+        "t": 224,
+        "win": 0,
+        "king": true,
+        "delta": 5,
+        "elapsed": 93.07
+      },
+      "next": {
+        "start": -50,
+        "t": 224,
+        "win": 0,
+        "king": true,
+        "delta": 5,
+        "elapsed": 69.28
+      }
+    },
+    {
+      "i": 1931,
+      "s": 7,
+      "t": 214,
+      "p": 1,
+      "old": {
+        "start": 50,
+        "t": 224,
+        "win": 0,
+        "king": true,
+        "delta": 0,
+        "elapsed": 75.67
+      },
+      "next": {
+        "start": 50,
+        "t": 224,
+        "win": 0,
+        "king": true,
+        "delta": 0,
+        "elapsed": 75.94
+      }
+    }
+  ]
+}

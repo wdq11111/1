@@ -19,7 +19,7 @@ function adj(W, H) {
 }
 const encD = (W, s, d, half) => { const r = (s / W) | 0, c = s - r * W; return (r * P + c) * 8 + d * 2 + (half ? 1 : 0); };
 
-function create(genome) {
+function create(genome, fastBelief = false) {
   const o = GENE.fill(genome);
   const idleG = o.idleOrder[0] === 'gather';
   // 工作数组
@@ -101,14 +101,19 @@ function create(genome) {
 
   // Track a visible mobile stack. When it vanishes, rank adjacent fog cells
   // using fresh captures and its last heading. Probabilities decay into fog.
-  function updateBelief(st, g, vis, enemyGeneral) {
+  function updateBelief(st, g, vis, enemyGeneral, active) {
     const T = g.turn;
     let observed = -1, observedArmy = o.beliefMin - 1, fresh = -1;
-    for (let i = 0; i < g.n; i++) {
+    if (active) for (let k = 0; k < active.count; k++) {
+      const i = active.changed[k];
+      if (vis[i] && !en[i]) st.enemySeen[i] = 0;
+    }
+    for (let k = 0, count = active ? active.enemyCount : g.n; k < count; k++) {
+      const i = active ? active.enemyCells[k] : k;
       if (!vis[i]) continue;
       if (!en[i] || i === enemyGeneral) { st.enemySeen[i] = 0; continue; }
-      if (ea[i] > observedArmy) { observed = i; observedArmy = ea[i]; }
-      if (!st.enemySeen[i] && st.contact >= 0) {
+      if (ea[i] > observedArmy || ea[i] === observedArmy && observed >= 0 && i < observed) { observed = i; observedArmy = ea[i]; }
+      if (!st.enemySeen[i] && st.contact >= 0 && i > fresh) {
         for (let d = 0; d < 4; d++) if (nb[4 * st.contact + d] === i) fresh = i;
       }
       st.enemySeen[i] = 1;
@@ -289,7 +294,7 @@ function create(genome) {
       beliefCount = 0;
       if (o.beliefOn) {
         if (!st.enemySeen) st.enemySeen = new Uint8Array(n);
-        updateBelief(st, g, vis, eGen);
+        updateBelief(st, g, vis, eGen, fastBelief && incremental ? view : null);
       }
       // ---- gen5：排行榜。对方总兵力、总格数是公开的；减去眼里看到的，就是迷雾里的兵（每格至少 1）----
       let hidden = 0;
