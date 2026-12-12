@@ -44,10 +44,15 @@ class MatchView {
   }
   transfer(g, cell, delta) {
     const owned = this.owned;
-    let k = 0;
-    while (k < this.ownedCount && owned[k] < cell) k++;
+    const len = this.ownedCount;
+    let k = len;
+    if (len && owned[len - 1] >= cell) {
+      let lo = 0, hi = len;
+      while (lo < hi) { const mid = (lo + hi) >>> 1; if (owned[mid] < cell) lo = mid + 1; else hi = mid; }
+      k = lo;
+    }
     if (delta === 1) {
-      owned.copyWithin(k + 1, k, this.ownedCount);
+      if (k < len) owned.copyWithin(k + 1, k, len);
       owned[k] = cell;
       this.ownedCount++;
     } else {

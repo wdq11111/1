@@ -42,9 +42,9 @@ function create(opts) {
   const budget = Math.max(4, opts.budget | 0 || 100);
   const HORIZON = opts.horizon || 40, BIAS = opts.bias !== undefined ? opts.bias : 0.02, CITYW = opts.cityW !== undefined ? opts.cityW : 10, OPPATK = opts.oppAtk !== undefined ? Math.max(0, Math.min(1, Number(opts.oppAtk) || 0)) : 0.25, EVERY = opts.every || 10, START = opts.start || 24;
   const myG = opts.genome || GENE.seed5(), opG = opts.oppGenome || GENE.seed5();
-  const minGen = GENE.fill(myG).minGenDist, expandUntil = GENE.fill(opG).expandUntil;
-  const real = MBOT.create(myG), simMe = MBOT.create(myG), simOp = PBOT.create(opG), stressOp = MBOT.create(opG);
-  let qa = null, da = null, threatDist = null;
+  const myOpts = GENE.fill(myG), minGen = myOpts.minGenDist, expandUntil = GENE.fill(opG).expandUntil;
+  const real = MBOT.create(myG), simMe = MBOT.create(myG), simOp = PBOT.create(opG, true), stressOp = MBOT.create(opG);
+  let qa = null, da = null, threatDist = null, threatNeed = null;
 
   function bfsFrom(W, H, srcs, pass, dist) {
     const n = W * H; dist.fill(-1, 0, n); if (!qa || qa.length < n) qa = new Int32Array(n);
@@ -168,19 +168,62 @@ function create(opts) {
     return { w: W, h: H, generals: gens, mountains, cities, cityArmies, owner, army };
   }
 
+  // All candidates in a scenario use the same initial world, but never share
+  // writable state. A fresh Game identity forces policy caches to reset.
+  const cloneArrays = Object.create(null);
+  const botArrayKeys = ['seen','enemySeen','dA','bad'];
+  const viewArrays = ['vis','coverage','changed','mark','owned','enemyCells','enemyIndex'];
+  const viewScalars = ['count','ownedCount','enemyCount','ownVersion','freeVersion','epoch','turn'];
+  const memoryArrays = ['mount','city','eOwn','eArmy'];
+  let templateWorld = null, template = null, scratchJournal = null, scratchOwner, scratchArmy, scratchCity;
+  function cloneBot(source) {
+    const dst = { ...source };
+    for (const k of botArrayKeys) {
+      const v = source[k]; if (!v) continue;
+      const a = cloneArrays[k]?.length === v.length ? cloneArrays[k] : (cloneArrays[k] = new v.constructor(v.length));
+      a.set(v); dst[k] = a;
+    }
+    return dst;
+  }
+  function openWorld(world, p, mem, turn) {
+    const n = world.owner.length;
+    if (templateWorld !== world) {
+      templateWorld = world;
+      const j = new (MATCH_J().MatchJournal)(n);
+      template = new GIO.Game(world, j);
+      template.owner.set(world.owner); template.army.set(world.army); template.turn = turn;
+      for (let i = 0; i < n; i++) if (template.owner[i] !== EMPTY || template.army[i]) j.touch(i);
+      const m = j.views[p].mem;
+      for (const key of memoryArrays) m[key].set(mem[key]);
+      m.eGen = mem.eGen;
+      j.sync(template);
+    }
+    if (!scratchJournal || scratchOwner.length !== n) {
+      scratchJournal = new (MATCH_J().MatchJournal)(n);
+      scratchOwner = new Int8Array(n); scratchArmy = new Int32Array(n); scratchCity = new Uint8Array(n);
+    }
+    const src = template.journal, j = scratchJournal;
+    j.owner.set(src.owner); j.army.set(src.army); j.score.set(src.score); j.land.set(src.land);
+    j.mark.fill(0); j.count = 0;
+    for (let q = 0; q < 2; q++) {
+      const a = src.views[q], b = j.views[q];
+      for (const key of viewArrays) b[key].set(a[key]);
+      for (const key of viewScalars) b[key] = a[key];
+      for (const key of memoryArrays) b.mem[key].set(a.mem[key]);
+      b.mem.eGen = a.mem.eGen;
+    }
+    scratchOwner.set(template.owner); scratchArmy.set(template.army); scratchCity.set(template.cityMask);
+    return Object.assign(Object.create(GIO.Game.prototype), { journal:j, W:template.W, H:template.H, n,
+      owner:scratchOwner, army:scratchArmy, mount:template.mount, obst:template.obst, cityMask:scratchCity,
+      cities:template.cities.slice(), generals:template.generals.slice(), deaths:[], alive:2, turn });
+  }
+
   // ---- 一次推演：返回 0..1（我方视角）----
   function rollout(S, g, p, mem, world, force, seed, stress) {
     const MATCH = MATCH_J(), op = 1 - p, n = g.n, W = g.W;
     if (world.generals[op] < 0) return 0.5;
-    const R = { w: world.w, h: world.h, generals: world.generals.slice(), mountains: world.mountains, cities: world.cities, cityArmies: world.cityArmies };
-    const journal = new MATCH.MatchJournal(n);
-    const g2 = new GIO.Game(R, journal);
-    g2.owner.set(world.owner); g2.army.set(world.army); g2.turn = g.turn;
-    for (let i = 0; i < n; i++) if (g2.owner[i] !== EMPTY || g2.army[i] !== 0) journal.touch(i);
-    const vm = journal.views[p].mem;
-    vm.mount.set(mem.mount); vm.city.set(mem.city); vm.eOwn.set(mem.eOwn); vm.eArmy.set(mem.eArmy); vm.eGen = mem.eGen;
-    journal.sync(g2);
-    const stMe = structuredClone(S.b); stMe.tKey = -1; stMe.tTgt = -2; stMe.force = force ? Object.assign({}, force, { until: Math.min(force.until, g.turn + EVERY) }) : null;
+    const g2 = openWorld(world, p, mem, g.turn), journal = g2.journal, vm = journal.views[p].mem;
+    const stMe = cloneBot(S.b); stMe.tKey = -1; stMe.tTgt = -2; stMe.force = force ? Object.assign({}, force, { until: Math.min(force.until, g.turn + EVERY) }) : null;
     const opponent = stress ? stressOp : simOp;
     const stOp = opponent.newState(); if (g.turn >= expandUntil) { stOp.phase = 'gather'; stOp.phaseAt = g.turn; }
     // 一部分推演里假设对手正在冲我的王城（看清最坏情况）
@@ -213,28 +256,36 @@ function create(opts) {
     return Math.min(1, Math.max(0, v - 0.2 * danger(g2, p) + 0.1 * danger(g2, op)));
   }
 
-  // Earliest reachable threat, bounded to five moves; mountains block it.
+  // Five-step shortest-path bound with visible-in-world garrison attrition and hostile merges.
   function danger(g2, q) {
     const gen = g2.generals[q]; if (gen < 0) return 1;
     const W = g2.W, H = g2.H, own = g2.owner, arm = g2.army, def = arm[gen];
     const horizon = Math.min(5, MATCH_J().MAXT - g2.turn);
     if (!qa || qa.length < g2.n) qa = new Int32Array(g2.n);
-    if (!threatDist || threatDist.length < g2.n) threatDist = new Int8Array(g2.n);
-    const ds = threatDist; ds.fill(-1, 0, g2.n); ds[gen] = 0; qa[0] = gen;
+    if (!threatDist || threatDist.length < g2.n) {
+      threatDist = new Int8Array(g2.n); threatNeed = new Int32Array(g2.n);
+    }
+    const ds = threatDist, need = threatNeed, foe = 1 - q;
+    ds.fill(-1, 0, g2.n); ds[gen] = 0; need[gen] = def + 1; qa[0] = gen;
     let worst = 0, hi = 1;
     for (let lo = 0; lo < hi; lo++) {
       const i = qa[lo], r = (i / W) | 0, c = i % W, d = ds[i];
-      if (d && own[i] === 1 - q) {
+      if (d && own[i] === foe && arm[i] > 1) {
         const end = g2.turn + d - 1;
-        const growth = (end >> 1) - (g2.turn >> 1) + Math.floor(end / 50) - Math.floor(g2.turn / 50);
-        worst = Math.max(worst, (arm[i] - d - def - growth) / (def + 5));
+        // Both moving army and capital receive global growth; only capital's
+        // per-round growth is charged against the attacking margin here.
+        const growth = (end >> 1) - (g2.turn >> 1);
+        worst = Math.max(worst, (arm[i] - need[i] + 1 - growth) / (def + 5));
       }
       if (d >= horizon) continue;
+      const required = i === gen ? need[i] + 1 : Math.max(2, need[i] + 1 + (own[i] === foe ? -arm[i] : arm[i]));
       for (let k = 0; k < 4; k++) {
         const rr = r + DR[k], cc = c + DC[k];
         if (rr < 0 || rr >= H || cc < 0 || cc >= W) continue;
         const j = rr * W + cc;
-        if (ds[j] < 0 && !g2.mount[j]) { ds[j] = d + 1; qa[hi++] = j; }
+        if (g2.mount[j]) continue;
+        if (ds[j] < 0) { ds[j] = d + 1; need[j] = required; qa[hi++] = j; }
+        else if (ds[j] === d + 1 && required < need[j]) need[j] = required;
       }
     }
     return Math.min(1, worst);
@@ -267,17 +318,26 @@ function create(opts) {
     if (edge >= 0 && edge !== big && edge !== gt) C.push({ k: 'edge', t: edge, force: { k: 'attack', t: edge, s: -1, until: T + 12 } });
     const cs = [];
     for (const c of g.cities) { if (c < 0 || !vis[c] || own[c] === p) continue;
-      const r = (c / W) | 0, d = Math.abs(r - gr) + Math.abs(c - r * W - gc);
-      if (own[c] === EMPTY && arm[c] < myBig - 2) cs.push({ c, d, e: false });
-      else if (own[c] === 1 - p) cs.push({ c, d, e: true }); }
+      const r = (c / W) | 0, col = c % W, d = Math.abs(r - gr) + Math.abs(col - gc);
+      let source = -1;
+      for (let k = 0; k < 4; k++) {
+        const rr = r + DR[k], cc = col + DC[k];
+        if (rr < 0 || rr >= g.H || cc < 0 || cc >= W) continue;
+        const i = rr * W + cc;
+        if (i === myGen || own[i] !== p || arm[i] <= 2 || arm[i] - 1 <= arm[c]) continue;
+        if (source < 0 || arm[i] > arm[source] || arm[i] === arm[source] && i < source) source = i;
+      }
+      if (own[c] === EMPTY && (source >= 0 || myBig - 1 > arm[c])) cs.push({ c, d, e:false, source });
+      else if (own[c] === 1 - p) cs.push({ c, d, e:true, source }); }
     for (let i = 0; i < n; i++) if (!vis[i] && mem.city[i] && K.eOwn[i] && i !== gt) cs.push({ c: i, d: 99, e: true });
-    cs.sort((a, b) => a.d - b.d);
-    for (const x of cs.slice(0, 2)) C.push({ k: x.e ? 'ecity' : 'city', t: x.c, force: { k: 'attack', t: x.c, s: -1, until: T + 15 } });
+    cs.sort((a, b) => Number((b.source ?? -1) >= 0) - Number((a.source ?? -1) >= 0) || a.d - b.d || a.c - b.c);
+    for (const x of cs.slice(0, 2)) C.push({ k: x.e ? 'ecity' : 'city', t: x.c, force: { k: 'attack', t: x.c, s: x.source ?? -1, until: T + 15 } });
     const unique = new Set();
     return C.filter(c => {
       if (!c.force) return true;
       if (c.k !== 'cont' && c.force.k === 'attack') c.force.intent = c.k;
-      const f = c.force, key = [f.k, f.t, f.s, f.prev, Math.min(f.until, T + EVERY), f.intent].join(':');
+      const f = c.force, mode = f.k === 'defend' && !myOpts.fortOn ? 'gather' : f.k;
+      const key = [mode, f.t, f.s, f.prev, Math.min(f.until, T + EVERY), f.intent].join(':');
       if (unique.has(key)) return false;
       unique.add(key); return true;
     });
@@ -331,8 +391,23 @@ function create(opts) {
       }
       if (vis && g.turn >= S.next && g.generals[p] >= 0) {
         S.next = g.turn + EVERY;
-        // 搜索时 bot 的内部缓存会被推演用的另一个实例改不到；真实执行者的缓存不受影响
-        S.b.force = decide(S, g, p, mem, rng32(S.rs + g.turn * 7919));
+        // If my move will resolve first and already wins strictly, MBOT
+        // will play that move; there is nothing to search.
+        const eg = g.generals[1 - p], W = g.W;
+        let win = false;
+        if ((g.turn & 1) === p && eg >= 0 && vis[eg]) {
+          const r = (eg / W) | 0, c = eg % W;
+          for (let k = 0; k < 4; k++) {
+            const rr = r + DR[k], cc = c + DC[k];
+            if (rr < 0 || rr >= g.H || cc < 0 || cc >= W) continue;
+            const i = rr * W + cc;
+            if (g.owner[i] === p && g.army[i] - 1 > g.army[eg]) { win = true; break; }
+          }
+        }
+        if (win) {
+          S.b.force = null;
+          S.last = { T:g.turn, k:'gen', label:'直接拿下王城', score:1, n:0, all:[] };
+        } else S.b.force = decide(S, g, p, mem, rng32(S.rs + g.turn * 7919));
       }
       return real.act(S.b, g, p, mem, rng);
     },
