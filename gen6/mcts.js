@@ -1,4 +1,5 @@
 /* mcts.js — gen6：不用神经网络的搜索 bot。
+ * v6.1.0：上一个方向可以“接着走”（少来回换主意）；1/4 的推演假设对手正冲我王城；局面评估加城市和王城危险度；猜王城时更偏向离我远的格。
  * 每 EVERY 个 tick 做一次决策：
  *   1. 列出几个“大方向”（照常 / 扩张 / 回家集兵 / 回防 / 打对方王城 / 打敌方大兵团 / 清边境 / 打城市）。
  *   2. 迷雾里看不见的东西先“猜”成一个完整局面（确定化）：对方王城在哪、迷雾里有多少敌方地盘和兵（用排行榜总数倒推）。
@@ -23,7 +24,7 @@ function rng32(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.
 function create(opts) {
   opts = opts || {};
   const budget = Math.max(4, opts.budget | 0 || 100);
-  const HORIZON = opts.horizon || 40, EVERY = opts.every || 10, START = opts.start || 24;
+  const HORIZON = opts.horizon || 40, BIAS = opts.bias !== undefined ? opts.bias : 0.02, CITYW = opts.cityW !== undefined ? opts.cityW : 10, OPPATK = opts.oppAtk !== undefined ? opts.oppAtk : 0.25, EVERY = opts.every || 10, START = opts.start || 24;
   const myG = opts.genome || GENE.seed5(), opG = opts.oppGenome || GENE.seed5();
   const minGen = GENE.fill(myG).minGenDist, expandUntil = GENE.fill(opG).expandUntil;
   const real = MBOT.create(myG), simMe = MBOT.create(myG), simOp = MBOT.create(opG);
@@ -66,7 +67,7 @@ function create(opts) {
         for (let i = 0; i < n; i++) {
           if (g.obst[i] || vis[i] || (seen && seen[i] && !eOwn[i])) continue;
           const r = (i / W) | 0, c = i - r * W; if (Math.abs(r - gr) + Math.abs(c - gc) < md) continue;
-          const d = dE ? dE[i] : 0; const w = dE ? (d < 0 ? 0.002 : Math.exp(-0.35 * d)) : 1;
+          const d = dE ? dE[i] : 0, far = Math.abs(r - gr) + Math.abs(c - gc); const w = (dE ? (d < 0 ? 0.002 : Math.exp(-0.35 * d)) : 1) * Math.exp(0.04 * far);
           cand.push(i); wts.push(w);
         }
       }
@@ -125,7 +126,7 @@ function create(opts) {
   }
 
   // ---- 一次推演：返回 0..1（我方视角）----
-  function rollout(S, g, p, mem, world, force, seed) {
+  function rollout(S, g, p, mem, world, force, seed, j) {
     const MATCH = MATCH_J(), op = 1 - p, n = g.n, W = g.W;
     if (world.generals[op] < 0) return 0.5;
     const R = { w: world.w, h: world.h, generals: world.generals.slice(), mountains: world.mountains, cities: world.cities, cityArmies: world.cityArmies };
@@ -138,6 +139,8 @@ function create(opts) {
     journal.sync(g2);
     const stMe = structuredClone(S.b); stMe.tKey = -1; stMe.tTgt = -2; stMe.force = force ? Object.assign({}, force) : null;
     const stOp = simOp.newState(); if (g.turn >= expandUntil) { stOp.phase = 'gather'; stOp.phaseAt = g.turn; }
+    // 一部分推演里假设对手正在冲我的王城（看清最坏情况）
+    if (OPPATK && ((j * 0.618034) % 1) < OPPATK) stOp.force = { k: 'attack', t: g.generals[p], s: -1, until: g.turn + 30 };
     const mOp = journal.views[op].mem, rnd = rng32(seed);
     const bots = [null, null], sts = [null, null], mems = [null, null];
     bots[p] = simMe; sts[p] = stMe; mems[p] = vm; bots[op] = simOp; sts[op] = stOp; mems[op] = mOp;
@@ -150,14 +153,33 @@ function create(opts) {
       g2.tick(); journal.sync(g2);
     }
     if (g2.over()) return g2.winner() === p ? 1 : 0;
-    const sc = journal.score, me = sc[p] + 1, you = sc[op] + 1;
-    return 0.5 + 0.5 * Math.tanh(1.5 * Math.log(me / you));
+    const sc = journal.score; let me = sc[p] + 1, you = sc[op] + 1;
+    if (CITYW) for (const c of g2.cities) { const o = g2.owner[c]; if (o === p) me += CITYW; else if (o === op) you += CITYW; }
+    const v = 0.5 + 0.5 * Math.tanh(1.5 * Math.log(me / you));
+    return Math.min(1, Math.max(0, v - 0.2 * danger(g2, p) + 0.1 * danger(g2, op)));
+  }
+
+  // 王城危险度 0..1：5 格以内有对方兵团，兵力比王城多（扣掉走过来的路程）
+  function danger(g2, q) {
+    const gen = g2.generals[q]; if (gen < 0) return 1;
+    const W = g2.W, gr = (gen / W) | 0, gc = gen - gr * W, own = g2.owner, arm = g2.army, def = arm[gen];
+    let worst = 0;
+    for (let r = Math.max(0, gr - 5); r <= Math.min(g2.H - 1, gr + 5); r++) for (let c = Math.max(0, gc - 5); c <= Math.min(W - 1, gc + 5); c++) {
+      const i = r * W + c, o = own[i]; if (o < 0 || o === q) continue;
+      const d = Math.abs(r - gr) + Math.abs(c - gc); if (d > 5) continue;
+      const x = (arm[i] - d - def) / (def + 5); if (x > worst) worst = x;
+    }
+    return Math.min(1, worst);
   }
 
   // ---- 候选方向（在真实局面里定好目标）----
   function candidates(S, g, p, mem, K) {
     const T = g.turn, n = g.n, W = g.W, vis = mem.vis, own = g.owner, arm = g.army;
     const C = [{ k: 'auto', force: null }];
+    // 上一个方向还没走完：把“接着走”也当一个候选，避免来回换主意
+    const F = S.b.force;
+    if (F && S.last && S.last.k !== 'auto' && T < F.until + 5 && !(F.t >= 0 && own[F.t] === p))
+      C.push({ k: 'cont', base: S.last.k, force: Object.assign({}, F, { until: Math.max(F.until, T + 10) }) });
     C.push({ k: 'expand', force: { k: 'expand', until: T + 10 } });
     C.push({ k: 'gather', force: { k: 'gather', until: T + 16 } });
     let anyEnemy = false; for (let i = 0; i < n; i++) if (K.eOwn[i]) { anyEnemy = true; break; }
@@ -195,14 +217,15 @@ function create(opts) {
     let used = 0;
     for (let r = 0; r < rounds && rem.length > 1; r++) {
       const left = budget - used, per = Math.max(1, Math.floor(left / ((rounds - r) * rem.length)));
-      for (const c of rem) for (let k = 0; k < per; k++) { const j = cnt[c]; sum[c] += rollout(S, g, p, mem, world(j), C[c].force, seeds[j]); cnt[c]++; used++; }
-      const mean = (c) => sum[c] / Math.max(1, cnt[c]) + (C[c].k === 'auto' ? 0.02 : 0);
+      for (const c of rem) for (let k = 0; k < per; k++) { const j = cnt[c]; sum[c] += rollout(S, g, p, mem, world(j), C[c].force, seeds[j], j); cnt[c]++; used++; }
+      const mean = (c) => sum[c] / Math.max(1, cnt[c]) + (C[c].k === 'auto' ? BIAS : 0);
       rem.sort((a, b) => mean(b) - mean(a));
       rem = rem.slice(0, Math.ceil(rem.length / 2));
     }
     const best = rem[0], ch = C[best];
-    S.last = { T: g.turn, k: ch.k, label: LABEL[ch.k], score: sum[best] / Math.max(1, cnt[best]), n: used,
-      all: C.map((c, i) => ({ k: c.k, label: LABEL[c.k], v: cnt[i] ? sum[i] / cnt[i] : null, n: cnt[i] })) };
+    const lab = (c) => c.k === 'cont' ? '继续：' + LABEL[c.base] : LABEL[c.k];
+    S.last = { T: g.turn, k: ch.k === 'cont' ? ch.base : ch.k, label: lab(ch), score: sum[best] / Math.max(1, cnt[best]), n: used,
+      all: C.map((c, i) => ({ k: c.k, label: lab(c), v: cnt[i] ? sum[i] / cnt[i] : null, n: cnt[i] })) };
     return ch.force ? Object.assign({}, ch.force) : null;
   }
 
